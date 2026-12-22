@@ -235,6 +235,8 @@ pub(crate) enum ClientInstruction {
     OuterGraphemeClusterMode(u8),
     HostProgramStatus(Option<zellij_utils::attention::HostProgramStatus>),
     HostProgramStatusSupported,
+    /// The host terminal takes OSC 508 trees: turn the session on.
+    Osc508Supported,
 }
 
 impl From<ServerToClientMsg> for ClientInstruction {
@@ -320,6 +322,7 @@ impl From<&ClientInstruction> for ClientContext {
             ClientInstruction::HostProgramStatusSupported => {
                 ClientContext::HostProgramStatusSupported
             },
+            ClientInstruction::Osc508Supported => ClientContext::Osc508Supported,
         }
     }
 }
@@ -1230,6 +1233,9 @@ pub fn start_client(
     let support_kitty_graphics_protocol = config_options
         .support_kitty_graphics_protocol
         .unwrap_or(true);
+    let support_semantic_tree_protocol = config_options
+        .support_semantic_tree_protocol
+        .unwrap_or(true);
     let should_start_web_server = config_options.web_server.map(|w| w).unwrap_or(false);
     let mut reconnect_to_session = None;
     os_input.unset_raw_mode().unwrap();
@@ -1387,6 +1393,7 @@ pub fn start_client(
                     stdin_ansi_parser,
                     explicitly_disable_kitty_keyboard_protocol,
                     support_kitty_graphics_protocol,
+                    support_semantic_tree_protocol,
                     !is_a_reconnect,
                     Some(resize_sender),
                 )
@@ -1557,6 +1564,7 @@ pub fn start_client(
 
     let mut exit_msg = String::new();
     let mut host_status_writer = host_status::HostStatusWriter::default();
+    let mut osc508_enabled = false;
     let mut synchronised_output = match os_input.env_variable("TERM").as_deref() {
         Some("alacritty") => Some(SyncOutput::DCS),
         _ => None,
@@ -1760,6 +1768,15 @@ pub fn start_client(
                     let _ = out.flush();
                 }
             },
+            ClientInstruction::Osc508Supported => {
+                // zellij composes the panes' trees and handles actions on
+                // its own tabs and panes, so it asks for numeric and text
+                // actions whatever the panes set (spec §10.2).
+                osc508_enabled = true;
+                let mut out = os_input.get_stdout_writer();
+                let _ = out.write_all(b"\x1b[?2508h\x1b[?2509h\x1b[?2510h");
+                let _ = out.flush();
+            },
             ClientInstruction::HostProgramStatusSupported => {
                 if let Some(sequence) = host_status_writer.set_supported() {
                     let mut out = os_input.get_stdout_writer();
@@ -1774,6 +1791,12 @@ pub fn start_client(
     if let Some(sequence) = host_status_writer.teardown() {
         let mut out = os_input.get_stdout_writer();
         let _ = out.write_all(sequence.as_bytes());
+        let _ = out.flush();
+    }
+    if osc508_enabled {
+        // End the session; the exit drain below reads the replies.
+        let mut out = os_input.get_stdout_writer();
+        let _ = out.write_all(b"\x1b[?2508l");
         let _ = out.flush();
     }
 

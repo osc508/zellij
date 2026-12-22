@@ -3390,6 +3390,18 @@ pub(crate) fn route_thread_main(
                             )
                             .with_context(err_context)?;
                         },
+                        ClientToServerMsg::Osc508FromHost { ref raw } => {
+                            send_to_screen_or_retry_queue!(
+                                senders,
+                                ScreenInstruction::Osc508FromHost {
+                                    client_id,
+                                    raw: raw.clone()
+                                },
+                                instruction,
+                                retry_queue
+                            )
+                            .with_context(err_context)?;
+                        },
                         ClientToServerMsg::KittyZlibSupport { supported } => {
                             send_to_screen_or_retry_queue!(
                                 senders,

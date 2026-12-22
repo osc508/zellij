@@ -22,6 +22,7 @@ pub(crate) fn stdin_loop(
     stdin_ansi_parser: Arc<Mutex<StdinAnsiParser>>,
     explicitly_disable_kitty_keyboard_protocol: bool,
     support_kitty_graphics_protocol: bool,
+    support_semantic_tree_protocol: bool,
     query_host_theme: bool,
     resize_sender: Option<std::sync::mpsc::Sender<()>>,
 ) {
@@ -46,8 +47,11 @@ pub(crate) fn stdin_loop(
         let can_query_terminal = true;
 
         if can_query_terminal {
-            let query_string =
-                build_startup_query_string(support_kitty_graphics_protocol, query_host_theme);
+            let query_string = build_startup_query_string(
+                support_kitty_graphics_protocol,
+                support_semantic_tree_protocol,
+                query_host_theme,
+            );
             {
                 let mut stdin_ansi_parser = stdin_ansi_parser.lock().unwrap();
                 stdin_ansi_parser.open_own_query_batch();
@@ -330,12 +334,15 @@ fn schedule_finalization(
     needs_finalization: &mut bool,
     reply_in_progress_since: &mut Option<Instant>,
 ) {
-    let pending = stdin_ansi_parser.lock().unwrap().pending_partial();
+    let (pending, osc508) = {
+        let p = stdin_ansi_parser.lock().unwrap();
+        (p.pending_partial(), p.osc508_in_progress())
+    };
     if fed_termwiz || pending != PendingPartial::None {
         *needs_finalization = true;
     }
     if pending.uses_reply_flush_guard() {
-        if reply_in_progress_since.is_none() {
+        if reply_in_progress_since.is_none() || osc508 {
             *reply_in_progress_since = Some(Instant::now());
         }
     } else {
@@ -413,6 +420,7 @@ fn realign_current_buffer(current_buffer: &mut Vec<u8>, input_parser: &InputPars
 /// they arrive; the UI does not block on them.
 fn build_startup_query_string(
     support_kitty_graphics_protocol: bool,
+    support_semantic_tree_protocol: bool,
     query_host_theme: bool,
 ) -> String {
     // <ESC>[14t => get text area size in pixels,
@@ -420,10 +428,17 @@ fn build_startup_query_string(
     // <ESC>]11;?<ESC>\ => get background color
     // <ESC>]10;?<ESC>\ => get foreground color
     // <ESC>[?2026$p => get synchronised output mode
+    // <ESC>[?2508$p => does the host terminal take OSC 508 trees? (omitted when
+    // the protocol is disabled, so the session is never turned on)
     // <ESC>_Ga=q,...<ESC>\ => probe kitty graphics support (omitted when the
     // protocol is disabled), answered by capable terminals only; the trailing
     // Primary DA is the barrier that resolves the probe negatively when it
     // goes unanswered
+    let semantic_tree_query = if support_semantic_tree_protocol {
+        "\u{1b}[?2508$p"
+    } else {
+        ""
+    };
     let kitty_graphics_probe = if support_kitty_graphics_protocol {
         "\u{1b}_Ga=q,i=31,s=1,v=1,t=d,f=24;AAAA\u{1b}\u{5c}\u{1b}_Ga=q,i=32,s=4,v=4,t=d,f=24,o=z;eJxjYCANAAAAMAAB\u{1b}\u{5c}"
     } else {
@@ -435,8 +450,8 @@ fn build_startup_query_string(
         ""
     };
     format!(
-        "{}{}\u{1b}]11;?\u{1b}\u{5c}\u{1b}]10;?\u{1b}\u{5c}\u{1b}[?2026$p{}{}\u{1b}[?2027$p\u{1b}[c",
-        host_theme_query, PIXEL_SIZE_QUERY, kitty_graphics_probe, PROGRAM_STATUS_QUERY
+        "{}{}\u{1b}]11;?\u{1b}\u{5c}\u{1b}]10;?\u{1b}\u{5c}\u{1b}[?2026$p{}{}{}\u{1b}[?2027$p\u{1b}[c",
+        host_theme_query, PIXEL_SIZE_QUERY, kitty_graphics_probe, PROGRAM_STATUS_QUERY, semantic_tree_query
     )
 }
 
@@ -500,10 +515,10 @@ mod tests {
 
     #[test]
     fn startup_query_has_no_palette_register_loop() {
-        let query = build_startup_query_string(true, false);
+        let query = build_startup_query_string(true, true, false);
         assert_eq!(
             query,
-            "\u{1b}[14t\u{1b}[16t\u{1b}]11;?\u{1b}\u{5c}\u{1b}]10;?\u{1b}\u{5c}\u{1b}[?2026$p\u{1b}_Ga=q,i=31,s=1,v=1,t=d,f=24;AAAA\u{1b}\u{5c}\u{1b}_Ga=q,i=32,s=4,v=4,t=d,f=24,o=z;eJxjYCANAAAAMAAB\u{1b}\u{5c}\u{1b}]7501;?\u{1b}\u{5c}\u{1b}[?2027$p\u{1b}[c"
+            "\u{1b}[14t\u{1b}[16t\u{1b}]11;?\u{1b}\u{5c}\u{1b}]10;?\u{1b}\u{5c}\u{1b}[?2026$p\u{1b}_Ga=q,i=31,s=1,v=1,t=d,f=24;AAAA\u{1b}\u{5c}\u{1b}_Ga=q,i=32,s=4,v=4,t=d,f=24,o=z;eJxjYCANAAAAMAAB\u{1b}\u{5c}\u{1b}]7501;?\u{1b}\u{5c}\u{1b}[?2508$p\u{1b}[?2027$p\u{1b}[c"
         );
         assert!(
             !query.contains("\u{1b}]4;"),
@@ -528,14 +543,14 @@ mod tests {
 
     #[test]
     fn startup_query_leads_with_the_host_theme_query_when_requested() {
-        let query = build_startup_query_string(false, true);
+        let query = build_startup_query_string(false, true, true);
         assert!(query.starts_with("\u{1b}[?996n\u{1b}[14t\u{1b}[16t"));
         assert!(query.ends_with("\u{1b}[c"));
     }
 
     #[test]
     fn startup_query_contains_kitty_probe_before_barrier() {
-        let query = build_startup_query_string(true, false);
+        let query = build_startup_query_string(true, true, false);
         assert!(query.contains("\u{1b}_Ga=q,i=31,s=1,v=1,t=d,f=24;AAAA\u{1b}\u{5c}"));
         let probe_pos = query.find("\u{1b}_Ga=q,i=31,").unwrap();
         let barrier_pos = query.find("\u{1b}[c").unwrap();
@@ -544,7 +559,7 @@ mod tests {
 
     #[test]
     fn startup_query_contains_zlib_probe_between_kitty_probe_and_barrier() {
-        let query = build_startup_query_string(true, false);
+        let query = build_startup_query_string(true, true, false);
         let probe_pos = query.find("\u{1b}_Ga=q,i=31,").unwrap();
         let zlib_probe_pos = query
             .find("\u{1b}_Ga=q,i=32,s=4,v=4,t=d,f=24,o=z;eJxjYCANAAAAMAAB\u{1b}\u{5c}")
@@ -557,15 +572,23 @@ mod tests {
     #[test]
     fn startup_query_asks_for_grapheme_cluster_mode_right_before_the_barrier() {
         for (kitty, theme) in [(true, true), (false, false)] {
-            let query = build_startup_query_string(kitty, theme);
+            let query = build_startup_query_string(kitty, true, theme);
             assert!(query.ends_with("\u{1b}[?2027$p\u{1b}[c"), "{:?}", query);
             assert_eq!(query.matches("\u{1b}[?2027$p").count(), 1);
         }
     }
 
     #[test]
+    fn startup_query_asks_for_semantic_trees_unless_the_protocol_is_disabled() {
+        for supported in [true, false] {
+            let query = build_startup_query_string(true, supported, false);
+            assert_eq!(query.contains("\u{1b}[?2508$p"), supported);
+        }
+    }
+
+    #[test]
     fn startup_query_omits_kitty_probe_when_the_protocol_is_disabled() {
-        let query = build_startup_query_string(false, false);
+        let query = build_startup_query_string(false, false, false);
         assert!(!query.contains("\u{1b}_G"));
         assert!(query.ends_with("\u{1b}[c"));
         assert!(query.starts_with("\u{1b}[14t\u{1b}[16t"));

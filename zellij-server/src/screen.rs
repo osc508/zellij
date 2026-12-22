@@ -613,6 +613,11 @@ pub enum ScreenInstruction {
         pane_id: PaneId,
         query: crate::host_query::HostQuery,
     },
+    /// An OSC 508 message from a client's terminal.
+    Osc508FromHost {
+        client_id: ClientId,
+        raw: Vec<u8>,
+    },
     NestedSessionMessageFromPane {
         pane_id: PaneId,
         message: NestedSessionMessage,
@@ -1413,6 +1418,7 @@ impl From<&ScreenInstruction> for ScreenContext {
             ScreenInstruction::PasteFromClipboard { .. } => ScreenContext::PasteFromClipboard,
             ScreenInstruction::RenderFrameAck { .. } => ScreenContext::RenderFrameAck,
             ScreenInstruction::ForwardHostQuery { .. } => ScreenContext::ForwardHostQuery,
+            ScreenInstruction::Osc508FromHost { .. } => ScreenContext::Osc508FromHost,
             ScreenInstruction::PromptReturnedInPane { .. } => ScreenContext::PromptReturnedInPane,
             ScreenInstruction::NestedSessionMessageFromPane { .. } => {
                 ScreenContext::NestedSessionMessageFromPane
@@ -2177,6 +2183,8 @@ pub(crate) struct Screen {
     state_report_target: Option<(PluginId, ClientId)>,
     next_forward_token: u32,
     pending_forwarded_queries: HashMap<u32, PendingForwardEntry>,
+    /// OSC 508 composition for every client.
+    osc508: crate::osc508::Mux,
     forward_queue: VecDeque<PendingForward>,
     forward_in_flight_token: Option<u32>,
     pending_clipboard_forwards: HashMap<u32, PendingForwardEntry>,
@@ -2554,6 +2562,7 @@ impl Screen {
             state_report_target: None,
             next_forward_token: 1, // 0 is reserved as the startup sentinel
             pending_forwarded_queries: HashMap::new(),
+            osc508: Default::default(),
             forward_queue: VecDeque::new(),
             forward_in_flight_token: None,
             pending_clipboard_forwards: HashMap::new(),
@@ -5869,6 +5878,145 @@ impl Screen {
         Ok(())
     }
 
+    /// Bring each client's terminal up to date with the composed OSC 508
+    /// tree of what it shows, and tell panes whether anyone wants their
+    /// trees. Returns whether anything was added to `output`.
+    fn osc508_render(&mut self, output: &mut Output) -> bool {
+        use crate::osc508::{PaneView, TabView, View};
+        let clients: Vec<(ClientId, usize)> = self
+            .active_tab_ids
+            .iter()
+            .filter(|(client, _)| !self.watcher_clients.contains_key(client))
+            .map(|(client, tab)| (*client, *tab))
+            .collect();
+        // A pane is wanted while a client whose terminal has a consumer
+        // shows it (spec §10.2.4).
+        let mut wanted: HashSet<PaneId> = HashSet::new();
+        for (client, tab_index) in &clients {
+            if self.osc508.client_wants_trees(*client) {
+                if let Some(tab) = self.tabs.get(tab_index) {
+                    wanted.extend(tab.osc508_panes().iter().map(|pane| pane.pid()));
+                }
+            }
+        }
+        let mut announcements = vec![];
+        for tab in self.tabs.values_mut() {
+            for pane in tab.osc508_all_panes_mut() {
+                let pane_id = pane.pid();
+                if let Some(session) = pane.osc508_session_mut() {
+                    if let (Some(bytes), PaneId::Terminal(id)) =
+                        (session.set_wanted(wanted.contains(&pane_id)), pane_id)
+                    {
+                        let _ = self
+                            .bus
+                            .senders
+                            .send_to_pty_writer(PtyWriteInstruction::Write(bytes, id, None));
+                    }
+                    for announcement in session.announcements.drain(..) {
+                        announcements.push((pane_id, announcement));
+                    }
+                }
+            }
+        }
+        let session_name = zellij_utils::envs::get_session_name().unwrap_or_default();
+        let mut added = false;
+        for (client, tab_index) in &clients {
+            if !self.osc508.client_wants_trees(*client) {
+                continue;
+            }
+            let Some(tab) = self.tabs.get(tab_index) else {
+                continue;
+            };
+            let mut tab_list: Vec<&Tab> = self.tabs.values().collect();
+            tab_list.sort_by_key(|t| t.position);
+            let tabs = tab_list
+                .iter()
+                .map(|t| TabView {
+                    id: t.id,
+                    name: t.name.clone(),
+                    active: t.id == tab.id,
+                })
+                .collect();
+            let panes = tab.osc508_panes();
+            let any_tree = panes.iter().any(|pane| {
+                pane.osc508_session()
+                    .is_some_and(|(session, _)| session.tree.is_some())
+            });
+            let views: Vec<PaneView> = panes
+                .iter()
+                .map(|pane| {
+                    let session = pane.osc508_session();
+                    let has_tree = session.is_some_and(|(s, _)| s.tree.is_some());
+                    PaneView {
+                        id: pane.pid(),
+                        title: pane.current_title(),
+                        x: pane.get_content_x(),
+                        y: pane.get_content_y(),
+                        cols: pane.get_content_columns(),
+                        rows: pane.get_content_rows(),
+                        cursor_row: session.map(|(_, row)| row),
+                        session: session.map(|(s, _)| s),
+                        text: (any_tree && !has_tree)
+                            .then(|| pane.dump_screen(false, Some(*client))),
+                    }
+                })
+                .collect();
+            let view = View {
+                session_name: session_name.clone(),
+                tabs,
+                focused: tab.get_active_pane_id(*client),
+                panes: views,
+            };
+            let mut bytes = self.osc508.compose(*client, &view);
+            for (pane_id, announcement) in &announcements {
+                if view.panes.iter().any(|p| p.id == *pane_id) {
+                    bytes.extend(self.osc508.announce(*client, announcement));
+                }
+            }
+            if !bytes.is_empty() {
+                output
+                    .add_post_vte_instruction_to_client(*client, &String::from_utf8_lossy(&bytes));
+                added = true;
+            }
+        }
+        self.osc508.collect_garbage();
+        added
+    }
+
+    /// Demand, idle, capabilities or an action from a client's terminal.
+    pub fn osc508_from_host(&mut self, client_id: ClientId, raw: Vec<u8>) -> Result<()> {
+        use crate::osc508::{FromHost, Routed};
+        let Some(message) = FromHost::parse(&raw) else {
+            return Ok(());
+        };
+        match self.osc508.from_host(client_id, message) {
+            Some(Routed::ToPane(pane_id, action)) => {
+                let bytes = self
+                    .tabs
+                    .values()
+                    .find_map(|tab| tab.get_pane_with_id(pane_id))
+                    .and_then(|pane| pane.osc508_session())
+                    .and_then(|(session, _)| session.act(&action));
+                if let (Some(bytes), PaneId::Terminal(id)) = (bytes, pane_id) {
+                    let _ = self
+                        .bus
+                        .senders
+                        .send_to_pty_writer(PtyWriteInstruction::Write(bytes, id, None));
+                }
+            },
+            Some(Routed::GoToTab(tab_id)) => {
+                if let Some(position) = self.tabs.get(&tab_id).map(|tab| tab.position) {
+                    self.go_to_tab(position + 1, client_id)?;
+                }
+            },
+            Some(Routed::FocusPane(pane_id)) => {
+                self.focus_pane_with_id(pane_id, false, false, client_id)?;
+            },
+            None => {},
+        }
+        self.render(None)
+    }
+
     pub fn render_to_clients(&mut self) -> Result<()> {
         // this method does the actual rendering and is triggered by a debounced BackgroundJob (see
         // the render method for more details)
@@ -6043,7 +6191,9 @@ impl Screen {
                 }
             }
 
-            if non_watcher_output_was_dirty || has_bell || has_osc7_update {
+            let has_osc508_update = self.osc508_render(&mut output);
+
+            if non_watcher_output_was_dirty || has_bell || has_osc7_update || has_osc508_update {
                 let mut serialized_output = output.serialize().context(err_context)?;
                 self.pace_structured_payloads(&mut serialized_output)
                     .context(err_context)?;
@@ -6969,6 +7119,7 @@ impl Screen {
 
     pub fn remove_client(&mut self, client_id: ClientId) -> Result<()> {
         let err_context = || format!("failed to remove client {client_id}");
+        self.osc508.remove_client(client_id);
         if !self.recently_disconnected_clients.contains(&client_id) {
             if self.recently_disconnected_clients.len() >= RECENTLY_DISCONNECTED_CLIENTS_LIMIT {
                 self.recently_disconnected_clients.pop_front();
@@ -13216,6 +13367,9 @@ pub(crate) fn screen_thread_main(
             },
             ScreenInstruction::ForwardHostQuery { pane_id, query } => {
                 screen.forward_host_query(pane_id, query);
+            },
+            ScreenInstruction::Osc508FromHost { client_id, raw } => {
+                screen.osc508_from_host(client_id, raw)?;
             },
             ScreenInstruction::NestedSessionMessageFromPane { pane_id, message } => {
                 screen.handle_nested_session_message_from_pane(pane_id, message);

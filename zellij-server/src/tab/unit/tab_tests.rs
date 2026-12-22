@@ -1288,6 +1288,39 @@ pub fn moving_pane_hidden_by_fullscreen_keeps_both_panes() {
 }
 
 #[test]
+pub fn osc508_panes_are_only_those_on_the_screen() {
+    let ids =
+        |tab: &Tab| -> Vec<PaneId> { tab.osc508_panes().iter().map(|pane| pane.pid()).collect() };
+    let size = Size {
+        cols: 121,
+        rows: 20,
+    };
+    let mut tab = create_new_tab(size, false);
+    tab.vertical_split(PaneId::Terminal(2), None, 1, None, None)
+        .unwrap();
+    assert_eq!(ids(&tab), vec![PaneId::Terminal(1), PaneId::Terminal(2)]);
+    tab.toggle_active_pane_fullscreen(1);
+    assert_eq!(
+        ids(&tab),
+        vec![PaneId::Terminal(2)],
+        "the fullscreen pane covers the other"
+    );
+    tab.toggle_active_pane_fullscreen(1);
+    assert_eq!(ids(&tab).len(), 2);
+
+    let collapsed = tab.tiled_panes.panes.get_mut(&PaneId::Terminal(1)).unwrap();
+    let mut geom = collapsed.position_and_size();
+    geom.stacked = Some(0);
+    geom.rows = zellij_utils::pane_size::Dimension::fixed(1);
+    collapsed.set_geom(geom);
+    assert_eq!(
+        ids(&tab),
+        vec![PaneId::Terminal(2)],
+        "a collapsed pane only shows its title"
+    );
+}
+
+#[test]
 pub fn closing_pane_next_to_stack_without_flexible_pane_removes_it() {
     let mut tab = create_tab_with_small_fixed_top_left_pane();
     tab.focus_pane_with_id(PaneId::Terminal(2), false, false, 1)

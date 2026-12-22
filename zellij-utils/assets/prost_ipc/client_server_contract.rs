@@ -2348,6 +2348,8 @@ pub struct Options {
     pub stacked_pane_list_orientation: ::core::option::Option<::prost::alloc::string::String>,
     #[prost(bool, optional, tag="89")]
     pub show_setup_screen: ::core::option::Option<bool>,
+    #[prost(bool, optional, tag="90")]
+    pub support_semantic_tree_protocol: ::core::option::Option<bool>,
 }
 /// Pane-targeting action messages
 #[allow(clippy::derive_partial_eq_without_eq)]
@@ -4269,7 +4271,7 @@ impl AppStartupMode {
 #[allow(clippy::derive_partial_eq_without_eq)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ClientToServerMsg {
-    #[prost(oneof="client_to_server_msg::Message", tags="1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38")]
+    #[prost(oneof="client_to_server_msg::Message", tags="1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39")]
     pub message: ::core::option::Option<client_to_server_msg::Message>,
 }
 /// Nested message and enum types in `ClientToServerMsg`.
@@ -4353,6 +4355,8 @@ pub mod client_to_server_msg {
         ClipboardPasteSupport(super::ClipboardPasteSupportMsg),
         #[prost(message, tag="38")]
         SubscribeToEvents(super::SubscribeToEventsMsg),
+        #[prost(message, tag="39")]
+        Osc508FromHost(super::Osc508FromHostMsg),
     }
 }
 #[allow(clippy::derive_partial_eq_without_eq)]
@@ -4535,6 +4539,12 @@ pub struct KittyGraphicsSupportMsg {
     pub supported: bool,
     #[prost(bool, tag="2")]
     pub local_media: bool,
+}
+#[allow(clippy::derive_partial_eq_without_eq)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct Osc508FromHostMsg {
+    #[prost(bytes="vec", tag="1")]
+    pub raw: ::prost::alloc::vec::Vec<u8>,
 }
 #[allow(clippy::derive_partial_eq_without_eq)]
 #[derive(Clone, PartialEq, ::prost::Message)]

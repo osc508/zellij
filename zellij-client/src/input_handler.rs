@@ -385,6 +385,17 @@ impl InputHandler {
                     .send_client_instructions
                     .send(ClientInstruction::OuterGraphemeClusterMode(value));
             },
+            AnsiStdinInstruction::Osc508Support(ps) => {
+                if ps == 1 || ps == 2 {
+                    let _ = self
+                        .send_client_instructions
+                        .send(ClientInstruction::Osc508Supported);
+                }
+            },
+            AnsiStdinInstruction::Osc508(raw) => {
+                self.os_input
+                    .send_to_server(ClientToServerMsg::Osc508FromHost { raw });
+            },
             AnsiStdinInstruction::ProgramStatusSupport => {
                 let _ = self
                     .send_client_instructions

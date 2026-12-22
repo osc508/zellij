@@ -3388,6 +3388,9 @@ impl Options {
             "support_kitty_graphics_protocol"
         )
         .map(|(v, _)| v);
+        let support_semantic_tree_protocol =
+            kdl_property_first_arg_as_bool_or_error!(kdl_options, "support_semantic_tree_protocol")
+                .map(|(v, _)| v);
         let grapheme_clusters =
             kdl_property_first_arg_as_bool_or_error!(kdl_options, "grapheme_clusters")
                 .map(|(v, _)| v);
@@ -3636,6 +3639,7 @@ impl Options {
             show_startup_tips,
             show_release_notes,
             show_setup_screen,
+            support_semantic_tree_protocol,
             advanced_mouse_actions,
             mouse_scroll_resize,
             scroll_mode_sync,
@@ -4741,6 +4745,34 @@ impl Options {
         };
         if let Some(support_kitty_graphics_protocol) = self.support_kitty_graphics_protocol {
             let mut node = create_node(support_kitty_graphics_protocol);
+            if add_comments {
+                node.set_leading(format!("{}\n", comment_text));
+            }
+            Some(node)
+        } else if add_comments {
+            let mut node = create_node(false);
+            node.set_leading(format!("{}\n// ", comment_text));
+            Some(node)
+        } else {
+            None
+        }
+    }
+    fn support_semantic_tree_protocol_to_kdl(&self, add_comments: bool) -> Option<KdlNode> {
+        let comment_text = format!("{}\n{}\n{}\n{}\n{}",
+            " ",
+            "// Enable or disable passing on what programs tell assistive technology, such as screen readers, with the Semantic Tree Protocol (OSC 508, the host terminal must also support it)",
+            "// (Requires restart)",
+            "// Default: true (if the host terminal supports it)",
+            "// ",
+        );
+
+        let create_node = |node_value: bool| -> KdlNode {
+            let mut node = KdlNode::new("support_semantic_tree_protocol");
+            node.push(KdlValue::Bool(node_value));
+            node
+        };
+        if let Some(support_semantic_tree_protocol) = self.support_semantic_tree_protocol {
+            let mut node = create_node(support_semantic_tree_protocol);
             if add_comments {
                 node.set_leading(format!("{}\n", comment_text));
             }
@@ -5885,6 +5917,11 @@ impl Options {
             self.support_kitty_graphics_protocol_to_kdl(add_comments)
         {
             nodes.push(support_kitty_graphics_protocol);
+        }
+        if let Some(support_semantic_tree_protocol) =
+            self.support_semantic_tree_protocol_to_kdl(add_comments)
+        {
+            nodes.push(support_semantic_tree_protocol);
         }
         if let Some(grapheme_clusters) = self.grapheme_clusters_to_kdl(add_comments) {
             nodes.push(grapheme_clusters);

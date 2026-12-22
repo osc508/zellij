@@ -550,6 +550,7 @@ fn test_client_messages() {
                 show_startup_tips: Some(true),
                 show_release_notes: Some(true),
                 show_setup_screen: Some(true),
+                support_semantic_tree_protocol: Some(true),
                 advanced_mouse_actions: Some(true),
                 mouse_scroll_resize: Some(true),
                 scroll_mode_sync: Some(true),

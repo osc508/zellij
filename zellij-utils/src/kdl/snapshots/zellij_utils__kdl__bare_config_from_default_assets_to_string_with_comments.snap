@@ -259,6 +259,12 @@ web_client {
 // 
 // support_kitty_graphics_protocol false
  
+// Enable or disable passing on what programs tell assistive technology, such as screen readers, with the Semantic Tree Protocol (OSC 508, the host terminal must also support it)
+// (Requires restart)
+// Default: true (if the host terminal supports it)
+// 
+// support_semantic_tree_protocol false
+ 
 // Count each grapheme cluster (an emoji sequence such as a flag or a skin tone, a letter with its accents) as one unit of width, as the Unicode standard does
 // When false, widths are counted per code point, the way older programs expect; programs can still ask for clusters with mode 2027
 // (Applies to new panes)

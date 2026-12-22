@@ -5572,6 +5572,7 @@ setting_keys! {
     DisableSessionMetadata => (TopLevel, "disable_session_metadata", true, Flag),
     SupportKittyKeyboardProtocol => (TopLevel, "support_kitty_keyboard_protocol", true, Flag),
     SupportKittyGraphicsProtocol => (TopLevel, "support_kitty_graphics_protocol", true, Flag),
+    SupportSemanticTreeProtocol => (TopLevel, "support_semantic_tree_protocol", true, Flag),
     GraphemeClusters => (TopLevel, "grapheme_clusters", false, Flag),
     MirrorResizesSourcePane => (TopLevel, "mirror_resizes_source_pane", false, Flag),
     LiveViewReleaseKey => (TopLevel, "live_view_release_key", false, Text),

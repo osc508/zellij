@@ -6669,6 +6669,7 @@ Config {
         disable_session_metadata: None,
         support_kitty_keyboard_protocol: None,
         support_kitty_graphics_protocol: None,
+        support_semantic_tree_protocol: None,
         grapheme_clusters: None,
         mirror_resizes_source_pane: None,
         live_view_release_key: None,

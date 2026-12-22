@@ -43,6 +43,7 @@ message ClientToServerMsg {
     AdoptSessionHistoryMsg adopt_session_history = 36;
     ClipboardPasteSupportMsg clipboard_paste_support = 37;
     SubscribeToEventsMsg subscribe_to_events = 38;
+    Osc508FromHostMsg osc508_from_host = 39;
   }
 }
 
@@ -162,6 +163,12 @@ message NestedSessionFrameFromHostMsg {
 message KittyGraphicsSupportMsg {
   bool supported = 1;
   bool local_media = 2;
+}
+
+// An OSC 508 message the host terminal sent the client: the raw bytes
+// of a `CSI ? 508 ; ... y` reply or an inbound `OSC 508` text action.
+message Osc508FromHostMsg {
+  bytes raw = 1;
 }
 
 message KittyZlibSupportMsg {

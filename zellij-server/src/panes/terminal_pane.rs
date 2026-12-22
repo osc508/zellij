@@ -1252,6 +1252,12 @@ impl Pane for TerminalPane {
     fn osc7_payload(&self) -> Option<&str> {
         self.grid.osc7_payload()
     }
+    fn osc508_session(&self) -> Option<(&crate::osc508::PaneSession, usize)> {
+        Some((&self.grid.osc508, self.grid.cursor_row()))
+    }
+    fn osc508_session_mut(&mut self) -> Option<&mut crate::osc508::PaneSession> {
+        Some(&mut self.grid.osc508)
+    }
     fn set_bell_notification(&mut self, val: bool) {
         self.has_bell_notification = val;
     }

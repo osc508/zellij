@@ -69,6 +69,11 @@ pub enum HostReply {
     SixelSupport(bool),
     GraphemeClusterMode(u8),
     ProgramStatusSupport,
+    /// DECRPM for OSC 508 (mode 2508): 1 or 2 means supported.
+    Osc508Support(u8),
+    /// An OSC 508 message for the server: capabilities, demand, idle, a
+    /// numeric action (`CSI ? 508 ; … y`) or a text action (`OSC 508`).
+    Osc508(Vec<u8>),
 }
 
 /// Retained alias for the pre-refactor type name used by other modules in
@@ -91,6 +96,12 @@ impl HostReply {
             static ref COLOR_REGISTER_RE: Regex = Regex::new(r"^4;(\d+);(.*)$").unwrap();
         }
         let s = std::str::from_utf8(payload).ok()?;
+        if s.starts_with("508;") {
+            let mut raw = b"\x1b]".to_vec();
+            raw.extend_from_slice(payload);
+            raw.extend_from_slice(b"\x1b\\");
+            return Some(HostReply::Osc508(raw));
+        }
         if s == "7501;?" || s.starts_with("7501;?:") {
             return Some(HostReply::ProgramStatusSupport);
         }
@@ -126,6 +137,13 @@ impl HostReply {
             // CSI ?2031h is enabled.
             static ref THEME_RE: Regex = Regex::new(r"^\u{1b}\[\?997;([12])n$").unwrap();
             static ref GRAPHEME_CLUSTER_RE: Regex = Regex::new(r"^\u{1b}\[\?2027;([0-4])\$y$").unwrap();
+            static ref OSC508_SUPPORT_RE: Regex = Regex::new(r"^\u{1b}\[\?2508;([0-4])\$y$").unwrap();
+        }
+        if let Some(caps) = OSC508_SUPPORT_RE.captures(s) {
+            return Some(HostReply::Osc508Support(caps[1].parse().ok()?));
+        }
+        if s.starts_with("\u{1b}[?508;") && s.ends_with('y') {
+            return Some(HostReply::Osc508(raw.to_vec()));
         }
         if let Some(caps) = GRAPHEME_CLUSTER_RE.captures(s) {
             let value: u8 = caps[1].parse().ok()?;
@@ -602,7 +620,11 @@ impl StdinAnsiParser {
                             .push(payload.get(3..).unwrap_or_default().to_vec());
                         continue;
                     } else if let Some(reply) = HostReply::from_osc_payload(&payload) {
+                        let is_osc508 = matches!(reply, HostReply::Osc508(_));
                         out.replies.push(reply);
+                        if is_osc508 {
+                            continue;
+                        }
                     }
                     if payload.starts_with(b"52;") {
                         if let Some(slot) = self.active_clipboard_forward.take() {
@@ -685,6 +707,12 @@ impl StdinAnsiParser {
                                 }
                                 continue;
                             }
+                            if let Some(HostReply::Osc508(_)) = reply {
+                                // Unsolicited, like a theme notification:
+                                // never part of a pane's forwarded reply.
+                                out.replies.extend(reply);
+                                continue;
+                            }
                             if let Some(reply) = reply {
                                 out.replies.push(reply);
                             }
@@ -731,6 +759,13 @@ impl StdinAnsiParser {
             || !self.nested_frame_extractor.partial_bytes().is_empty()
             || !self.partial_apc.is_empty();
         out
+    }
+
+    /// An OSC 508 text action from the host is partway through. Those can
+    /// be long and arrive in slow pieces (over ssh, say), so the reply
+    /// guard counts from the last piece rather than the first.
+    pub fn osc508_in_progress(&self) -> bool {
+        self.partial_osc.starts_with(b"\x1b]508;")
     }
 
     pub fn pending_partial(&self) -> PendingPartial {

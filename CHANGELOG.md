@@ -28,6 +28,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/)
 * feat: `zellij events` to allow subscribing to events from the CLI (https://github.com/zellij-org/zellij/pull/5943)
 * feat: `show_setup_screen` option to disable the setup screen (https://github.com/zellij-org/zellij/pull/5946)
 * feat: open shell scripts and folders with the desktop app on macOS (https://github.com/zellij-org/zellij/pull/5947)
+* feat: pass what programs tell screen readers with the Semantic Tree Protocol (OSC 508) on to the host terminal
 * fix: building against OpenSSL 4 when linking the system OpenSSL (https://github.com/zellij-org/zellij/pull/5937)
 * fix: accept backspace in addition to del where relevant in interfaces like the session-manager (https://github.com/zellij-org/zellij/pull/5952)
 * fix: honor stack-list orientation in fullscreen (https://github.com/zellij-org/zellij/pull/5922)

@@ -2187,3 +2187,42 @@ fn grapheme_cluster_mode_is_not_settled_by_a_pane_barrier() {
     let own = parser.feed(b"\x1b[?62;22c");
     assert_eq!(grapheme_cluster_replies(&own.replies), vec![0]);
 }
+
+/// The raw OSC 508 messages among some replies.
+fn osc508_messages(replies: &[HostReply]) -> Vec<&[u8]> {
+    replies
+        .iter()
+        .filter_map(|reply| match reply {
+            HostReply::Osc508(raw) => Some(raw.as_slice()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn osc508_support_reply() {
+    let mut parser = StdinAnsiParser::new();
+    let (replies, residue) = feed_once(&mut parser, b"\x1b[?2508;2$y");
+    assert!(matches!(replies[..], [HostReply::Osc508Support(2)]));
+    assert!(residue.is_empty());
+}
+
+#[test]
+fn osc508_messages_never_become_keyboard_input() {
+    let action: &[u8] = b"\x1b]508;t=action:node=4:do=set_value;eyJ9\x1b\\";
+    for message in [b"\x1b[?508;2;1y".as_slice(), b"\x1b[?508;4;0;7;1y", action] {
+        let mut parser = StdinAnsiParser::new();
+        let (replies, residue) = feed_once(&mut parser, message);
+        assert_eq!(osc508_messages(&replies), vec![message]);
+        assert!(residue.is_empty());
+    }
+
+    let mut fragmented = StdinAnsiParser::new();
+    let (first, second) = action.split_at(20);
+    assert!(fragmented.feed(first).replies.is_empty());
+    assert!(fragmented.osc508_in_progress());
+    let out = fragmented.feed(second);
+    assert_eq!(osc508_messages(&out.replies), vec![action]);
+    assert!(out.residue.is_empty());
+    assert!(!fragmented.osc508_in_progress());
+}

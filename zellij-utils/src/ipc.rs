@@ -244,6 +244,11 @@ pub enum ClientToServerMsg {
     KittyZlibSupport {
         supported: bool,
     },
+    /// An OSC 508 message from the host terminal (capabilities, demand,
+    /// idle or an action), as the raw bytes it arrived in.
+    Osc508FromHost {
+        raw: Vec<u8>,
+    },
     SixelSupport {
         supported: bool,
     },

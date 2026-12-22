@@ -17,7 +17,7 @@ use crate::{
         InputMode as ProtoInputMode, KeyMsg, KillSessionMsg, KittyGraphicsSupportMsg,
         KittyZlibSupportMsg, LayoutMetadata as ProtoLayoutMetadata, LogErrorMsg, LogMsg,
         MobileActivePaneMsg, MobilePaneMsg, MobileRenderPrefsMsg, MobileSessionMsg, MobileSizeMsg,
-        MobileStateMsg, MobileTabMsg, NestedSessionFrameFromHostMsg,
+        MobileStateMsg, MobileTabMsg, NestedSessionFrameFromHostMsg, Osc508FromHostMsg,
         PaneMetadata as ProtoPaneMetadata, PaneRenderUpdateMsg, PasteFromClipboardMsg,
         PeerAttentionChangedMsg, QueryTerminalSizeMsg, RenamedSessionMsg, RenderFrameAckMsg,
         RenderFrameMsg, RenderMsg, RequestSessionAttentionMsg, RequestSessionListMsg,
@@ -181,6 +181,9 @@ impl From<ClientToServerMsg> for ProtoClientToServerMsg {
             }),
             ClientToServerMsg::KittyZlibSupport { supported } => {
                 client_to_server_msg::Message::KittyZlibSupport(KittyZlibSupportMsg { supported })
+            },
+            ClientToServerMsg::Osc508FromHost { raw } => {
+                client_to_server_msg::Message::Osc508FromHost(Osc508FromHostMsg { raw })
             },
             ClientToServerMsg::SixelSupport { supported } => {
                 client_to_server_msg::Message::SixelSupport(SixelSupportMsg { supported })
@@ -425,6 +428,9 @@ impl TryFrom<ProtoClientToServerMsg> for ClientToServerMsg {
                     supported: msg.supported,
                     local_media: msg.local_media,
                 })
+            },
+            Some(client_to_server_msg::Message::Osc508FromHost(msg)) => {
+                Ok(ClientToServerMsg::Osc508FromHost { raw: msg.raw })
             },
             Some(client_to_server_msg::Message::KittyZlibSupport(msg)) => {
                 Ok(ClientToServerMsg::KittyZlibSupport {
@@ -1253,6 +1259,7 @@ impl From<crate::input::options::Options>
             show_startup_tips: options.show_startup_tips,
             show_release_notes: options.show_release_notes,
             show_setup_screen: options.show_setup_screen,
+            support_semantic_tree_protocol: options.support_semantic_tree_protocol,
             advanced_mouse_actions: options.advanced_mouse_actions,
             mouse_scroll_resize: options.mouse_scroll_resize,
             scroll_mode_sync: options.scroll_mode_sync,
@@ -1436,6 +1443,7 @@ impl TryFrom<crate::client_server_contract::client_server_contract::Options>
             show_startup_tips: options.show_startup_tips,
             show_release_notes: options.show_release_notes,
             show_setup_screen: options.show_setup_screen,
+            support_semantic_tree_protocol: options.support_semantic_tree_protocol,
             advanced_mouse_actions: options.advanced_mouse_actions,
             mouse_scroll_resize: options.mouse_scroll_resize,
             scroll_mode_sync: options.scroll_mode_sync,

@@ -1007,6 +1007,14 @@ pub trait Pane {
     fn osc7_payload(&self) -> Option<&str> {
         None
     }
+    /// The OSC 508 session of the program in this pane, if it is a
+    /// terminal pane, and the cursor's row within the pane.
+    fn osc508_session(&self) -> Option<(&crate::osc508::PaneSession, usize)> {
+        None
+    }
+    fn osc508_session_mut(&mut self) -> Option<&mut crate::osc508::PaneSession> {
+        None
+    }
     fn set_bell_notification(&mut self, _val: bool) {}
     fn get_bell_notification(&self) -> bool {
         false
@@ -4956,6 +4964,42 @@ impl Tab {
     pub fn take_pane_not_created_reason(&mut self, pid: &PaneId) -> Option<PaneNotCreatedReason> {
         self.panes_not_created.remove(pid)
     }
+    /// The selectable panes a client sees in this tab, in reading order,
+    /// for OSC 508 composition. Panes behind a fullscreen pane, and those
+    /// collapsed in a stack, are left out.
+    pub fn osc508_panes(&self) -> Vec<&dyn Pane> {
+        let rendered = self.tiled_panes.rendered_pane_ids();
+        let mut panes: Vec<&dyn Pane> = self
+            .tiled_panes
+            .get_panes()
+            .filter(|(id, _)| rendered.contains(id))
+            .map(|(_, pane)| pane.as_ref())
+            .filter(|pane| pane.selectable())
+            .collect();
+        if self.are_floating_panes_visible() {
+            panes.extend(
+                self.floating_panes
+                    .get_panes()
+                    .map(|(_, pane)| pane.as_ref())
+                    .filter(|pane| pane.selectable()),
+            );
+        }
+        panes.sort_by_key(|pane| (pane.get_content_y(), pane.get_content_x()));
+        panes
+    }
+
+    /// Every pane in this tab, visible or not, for OSC 508 demand.
+    pub fn osc508_all_panes_mut(&mut self) -> Vec<&mut Box<dyn Pane>> {
+        let mut panes: Vec<&mut Box<dyn Pane>> = self
+            .tiled_panes
+            .get_panes_mut()
+            .map(|(_, pane)| pane)
+            .collect();
+        panes.extend(self.floating_panes.get_panes_mut().map(|(_, pane)| pane));
+        panes.extend(self.suppressed_panes.values_mut().map(|(_, pane)| pane));
+        panes
+    }
+
     pub fn has_pane_with_pid(&self, pid: &PaneId) -> bool {
         self.tiled_panes.panes_contain(pid)
             || self.floating_panes.panes_contain(pid)

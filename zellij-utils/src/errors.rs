@@ -331,6 +331,7 @@ pub enum ScreenContext {
     PasteFromClipboard,
     RenderFrameAck,
     ForwardHostQuery,
+    Osc508FromHost,
     NestedSessionMessageFromPane,
     PromptReturnedInPane,
     NestedGuestPingTick,
@@ -696,6 +697,7 @@ pub enum ClientContext {
     EmitNestedSessionFrame,
     HostProgramStatus,
     HostProgramStatusSupported,
+    Osc508Supported,
 }
 
 /// Stack call representations corresponding to the different types of [`ServerInstruction`]s.

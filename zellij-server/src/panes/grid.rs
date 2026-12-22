@@ -1027,6 +1027,8 @@ pub struct Grid {
     /// later routed back to this pane's pty.
     pub pending_forwarded_queries: Vec<crate::host_query::HostQuery>,
     pub pending_nested_session_messages: Vec<NestedSessionMessage>,
+    /// OSC 508 session for the program in this pane.
+    pub osc508: crate::osc508::PaneSession,
     pub ui_components_enabled: bool,
     ui_component_bytes: Option<Vec<u8>>,
     nested_frame_bytes: Option<Vec<u8>>,
@@ -1390,6 +1392,7 @@ impl Grid {
             clear_viewport_before_rendering: false,
             active_charset: Default::default(),
             pending_messages_to_pty: vec![],
+            osc508: Default::default(),
             terminal_emulator_colors,
             terminal_emulator_color_codes,
             output_buffer: Default::default(),
@@ -2456,6 +2459,10 @@ impl Grid {
         }
         self.reset_terminal_state();
         self.mark_for_rerender();
+    }
+    /// The cursor's row within the viewport, for OSC 508 inline regions.
+    pub fn cursor_row(&self) -> usize {
+        self.cursor.y
     }
     /// Dumps all lines above terminal viewport and the viewport itself to a string
     pub fn dump_screen(&self, full: bool) -> String {
@@ -5536,6 +5543,11 @@ impl Handler for Grid {
                 }
             },
 
+            b"508" => {
+                let replies = self.osc508.osc(&params[1..]);
+                self.pending_messages_to_pty.extend(replies);
+            },
+
             b"7501" => match crate::attention::program_status::parse(params, bell_terminated) {
                 Some(crate::attention::program_status::ProgramStatusMessage::Query) => {
                     self.pending_messages_to_pty.push(
@@ -6002,6 +6014,14 @@ impl Handler for Grid {
             };
             if first_intermediate_is_questionmark {
                 for param in params_iter.map(|param| param[0]) {
+                    let in_alt = self.alternate_screen_state.is_some();
+                    if let Some(replies) = self.osc508.set_mode(param, false, in_alt) {
+                        self.pending_messages_to_pty.extend(replies);
+                        continue;
+                    }
+                    if matches!(param, 1049 | 1047 | 47) && self.osc508.started_in_alt {
+                        self.osc508.end();
+                    }
                     match param {
                         2026 => {
                             self.unlock_renders();
@@ -6109,6 +6129,11 @@ impl Handler for Grid {
             };
             if first_intermediate_is_questionmark {
                 for param in params_iter.map(|param| param[0]) {
+                    let in_alt = self.alternate_screen_state.is_some();
+                    if let Some(replies) = self.osc508.set_mode(param, true, in_alt) {
+                        self.pending_messages_to_pty.extend(replies);
+                        continue;
+                    }
                     match param {
                         25 => {
                             self.show_cursor();
@@ -6228,6 +6253,10 @@ impl Handler for Grid {
             };
             if first_intermediate_is_questionmark {
                 for param in params_iter.map(|param| param[0]) {
+                    if let Some(reply) = self.osc508.report_mode(param) {
+                        self.pending_messages_to_pty.push(reply);
+                        continue;
+                    }
                     match param {
                         2026 => {
                             let response = "\u{1b}[?2026;2$y";
@@ -6649,6 +6678,7 @@ impl Handler for Grid {
                 self.move_cursor_up_with_scrolling(1);
             },
             (b'c', None) => {
+                self.osc508.end();
                 self.reset_terminal_state();
                 self.grapheme_mode = self.grapheme_mode_by_default;
                 self.shell_reports.reset();

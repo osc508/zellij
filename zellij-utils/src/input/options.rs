@@ -397,6 +397,13 @@ pub struct Options {
     #[serde(default)]
     pub support_kitty_graphics_protocol: Option<bool>,
 
+    /// Whether to pass on what programs tell assistive technology, such as screen readers, with
+    /// the Semantic Tree Protocol (OSC 508, must also be supported by the host terminal),
+    /// defaults to true if the terminal supports it
+    #[clap(long, value_parser)]
+    #[serde(default)]
+    pub support_semantic_tree_protocol: Option<bool>,
+
     #[clap(
         long,
         value_parser,
@@ -809,6 +816,9 @@ impl Options {
         let show_startup_tips = other.show_startup_tips.or(self.show_startup_tips);
         let show_release_notes = other.show_release_notes.or(self.show_release_notes);
         let show_setup_screen = other.show_setup_screen.or(self.show_setup_screen);
+        let support_semantic_tree_protocol = other
+            .support_semantic_tree_protocol
+            .or(self.support_semantic_tree_protocol);
         let advanced_mouse_actions = other.advanced_mouse_actions.or(self.advanced_mouse_actions);
         let mouse_scroll_resize = other.mouse_scroll_resize.or(self.mouse_scroll_resize);
         let scroll_mode_sync = other.scroll_mode_sync.or(self.scroll_mode_sync);
@@ -916,6 +926,7 @@ impl Options {
             show_startup_tips,
             show_release_notes,
             show_setup_screen,
+            support_semantic_tree_protocol,
             advanced_mouse_actions,
             mouse_scroll_resize,
             scroll_mode_sync,
@@ -1040,6 +1051,9 @@ impl Options {
         let show_startup_tips = other.show_startup_tips.or(self.show_startup_tips);
         let show_release_notes = other.show_release_notes.or(self.show_release_notes);
         let show_setup_screen = other.show_setup_screen.or(self.show_setup_screen);
+        let support_semantic_tree_protocol = other
+            .support_semantic_tree_protocol
+            .or(self.support_semantic_tree_protocol);
         let advanced_mouse_actions = other.advanced_mouse_actions.or(self.advanced_mouse_actions);
         let mouse_scroll_resize = other.mouse_scroll_resize.or(self.mouse_scroll_resize);
         let scroll_mode_sync = other.scroll_mode_sync.or(self.scroll_mode_sync);
@@ -1150,6 +1164,7 @@ impl Options {
             show_startup_tips,
             show_release_notes,
             show_setup_screen,
+            support_semantic_tree_protocol,
             advanced_mouse_actions,
             mouse_scroll_resize,
             scroll_mode_sync,
