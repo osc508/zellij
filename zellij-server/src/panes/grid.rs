@@ -2464,6 +2464,48 @@ impl Grid {
     pub fn cursor_row(&self) -> usize {
         self.cursor.y
     }
+    /// The visible text as `dump_screen` gives it, less the viewport rows
+    /// in `skip`, with the cursor as a code point offset into it if it's on
+    /// a row that's there. For OSC 508 `terminal` nodes.
+    pub fn osc508_text(&self, skip: Option<std::ops::Range<usize>>) -> (String, Option<usize>) {
+        let rows: Vec<(usize, &Row)> = self
+            .viewport
+            .iter()
+            .enumerate()
+            .filter(|(y, _)| !skip.as_ref().is_some_and(|skip| skip.contains(y)))
+            .collect();
+        let mut text = String::new();
+        let mut chars = 0;
+        let mut caret = None;
+        for (i, (y, row)) in rows.iter().enumerate() {
+            let row = row.with_trailing_blanks();
+            if row.is_canonical && i > 0 {
+                text.push('\n');
+                chars += 1;
+            }
+            let ends_a_logical_line = rows.get(i + 1).map_or(true, |(_, next)| next.is_canonical);
+            let mut line = String::new();
+            let mut width = 0;
+            let mut before_cursor = None;
+            for character in &row.columns {
+                if *y == self.cursor.y && width >= self.cursor.x && before_cursor.is_none() {
+                    before_cursor = Some(line.chars().count());
+                }
+                character.push_text_to(&mut line);
+                width += character.width();
+            }
+            if ends_a_logical_line {
+                line.truncate(line.trim_end_matches(' ').len());
+            }
+            let length = line.chars().count();
+            if *y == self.cursor.y {
+                caret = Some(chars + before_cursor.unwrap_or(length).min(length));
+            }
+            chars += length;
+            text.push_str(&line);
+        }
+        (text, caret)
+    }
     /// Dumps all lines above terminal viewport and the viewport itself to a string
     pub fn dump_screen(&self, full: bool) -> String {
         let viewport: String = dump_screen!(self.viewport);
@@ -4225,6 +4267,14 @@ impl Grid {
             MarkKind::CommandEnd { exit_code, .. } => Some(Osc133MarkerKind::End(*exit_code)),
             _ => None,
         };
+        if matches!(
+            mark.kind,
+            MarkKind::PromptStart { main: true } | MarkKind::CommandEnd { .. }
+        ) {
+            // The shell is back, so whatever program set up an OSC 508
+            // session has gone (spec §6.5).
+            self.osc508.end();
+        }
         let mut signal = None;
         match &mark.kind {
             MarkKind::PromptStart { main: true } => {
@@ -6245,6 +6295,9 @@ impl Handler for Grid {
                     }
                 }
             }
+        } else if c == 'p' && intermediates.first() == Some(&b'!') {
+            // DECSTR, a soft reset, ends any OSC 508 session (spec §6.5).
+            self.osc508.end();
         } else if c == 'p' {
             let first_intermediate_is_questionmark = match intermediates.get(0) {
                 Some(b'?') => true,

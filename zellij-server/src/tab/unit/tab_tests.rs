@@ -39,7 +39,15 @@ use zellij_utils::{
 #[derive(Clone)]
 struct FakeInputOutput {}
 
+thread_local! {
+    /// What `foreground_process_group` reports for every pane.
+    static FOREGROUND_PROCESS_GROUP: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
+}
+
 impl ServerOsApi for FakeInputOutput {
+    fn foreground_process_group(&self, _terminal_id: u32) -> Option<i32> {
+        FOREGROUND_PROCESS_GROUP.with(|group| group.get())
+    }
     fn set_terminal_size_using_terminal_id(
         &self,
         _id: u32,
@@ -1285,6 +1293,34 @@ pub fn moving_pane_hidden_by_fullscreen_keeps_both_panes() {
     tab.tiled_panes
         .move_pane(!search_backwards, PaneId::Terminal(1));
     assert_eq!(tab.tiled_panes.panes.len(), 2, "both panes remain");
+}
+
+#[test]
+pub fn osc508_session_ends_when_its_program_leaves_the_foreground() {
+    use base64::Engine;
+    let size = Size {
+        cols: 121,
+        rows: 20,
+    };
+    let mut tab = create_new_tab(size, false);
+    let tree = r#"{"full":true,"seq":1,"root":1,"focus":1,"name":"t","nodes":[{"id":1,"role":"button","label":"b"}]}"#;
+    let enable = format!(
+        "\x1b[?2508h\x1b]508;t=update:f=1;{}\x1b\\",
+        base64::engine::general_purpose::STANDARD.encode(tree)
+    );
+    let has_tree = |tab: &Tab| {
+        tab.get_pane_with_id(PaneId::Terminal(1))
+            .and_then(|pane| pane.osc508_session())
+            .is_some_and(|(session, _)| session.tree.is_some())
+    };
+    FOREGROUND_PROCESS_GROUP.with(|group| group.set(Some(4711)));
+    tab.handle_pty_bytes(1, enable.into_bytes()).unwrap();
+    tab.handle_pty_bytes(1, b"drawing".to_vec()).unwrap();
+    assert!(has_tree(&tab));
+    // The program crashed and the shell has the terminal again.
+    FOREGROUND_PROCESS_GROUP.with(|group| group.set(Some(42)));
+    tab.handle_pty_bytes(1, b"$ ".to_vec()).unwrap();
+    assert!(!has_tree(&tab));
 }
 
 #[test]

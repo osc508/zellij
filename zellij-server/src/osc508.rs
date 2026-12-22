@@ -28,6 +28,12 @@ pub const MODE_TREES: u16 = 2508;
 pub const MODE_ACTIONS: u16 = 2509;
 pub const MODE_TEXT_ACTIONS: u16 = 2510;
 
+/// The least a terminal accepts (spec §13), which is what zellij assumes
+/// of the terminal its client runs in until it says otherwise.
+const MIN_CHUNK_KIB: usize = 4;
+const MIN_MSG_KIB: usize = 256;
+const MIN_NODES: usize = 2000;
+
 /// What zellij accepts from a pane (spec §5.1, §13).
 const CHUNK_KIB: usize = 4;
 const MSG_KIB: usize = 1024;
@@ -39,6 +45,11 @@ const MAX_VALUE: usize = 16 * 1024;
 const MAX_ANNOUNCE: usize = 1024;
 const MAX_CUSTOM_ACTIONS: usize = 16;
 const CHUNK_GAP: Duration = Duration::from_secs(1);
+/// Asking again for a full tree after a rejected update (spec §8.4).
+const RETRY_FIRST: Duration = Duration::from_secs(2);
+const RETRY_LONGEST: Duration = Duration::from_secs(60);
+const RETRY_AFTER_REJECTED_FULL: Duration = Duration::from_secs(10);
+const MAX_REJECTED_FULL: u8 = 3;
 /// numeric actions, text actions, bounds used (spec §5.1).
 const FLAGS: u32 = 1 | 2 | 4;
 
@@ -104,11 +115,20 @@ pub enum Rejection {
     Invalid,
 }
 
+/// A JSON number without a fraction, however it's written: `2.0` is 2.
+fn integer(value: &Value) -> Option<i64> {
+    value.as_i64().or_else(|| {
+        let n = value.as_f64()?;
+        (n.fract() == 0.0 && n.abs() < 2f64.powi(53)).then_some(n as i64)
+    })
+}
+
+fn count(value: &Value) -> Option<u32> {
+    integer(value).and_then(|n| u32::try_from(n).ok())
+}
+
 fn node_id(value: &Value) -> Option<u32> {
-    value
-        .as_u64()
-        .filter(|id| *id >= 1 && *id <= u32::MAX as u64)
-        .map(|id| id as u32)
+    count(value).filter(|id| *id >= 1)
 }
 
 fn id_list(node: &Map<String, Value>, key: &str) -> Vec<u32> {
@@ -141,119 +161,277 @@ fn sanitize(text: &str, keep_lines: bool) -> String {
         .collect()
 }
 
-/// Clean a string of an object in place, if it has it.
-fn clean_field(
-    object: &mut Map<String, Value>,
-    key: &str,
-    limit: usize,
-    keep_lines: bool,
-) -> Option<()> {
-    if let Some(Value::String(text)) = object.get_mut(key) {
-        if text.len() > limit {
-            return None;
-        }
-        *text = clean(text, keep_lines)?;
-    }
-    Some(())
+/// What one field of a node holds (spec §7.3).
+#[derive(Debug, Clone, Copy)]
+enum Field {
+    /// A string of at most this many bytes, on one line.
+    Text(usize),
+    /// `value`, which may span lines in some nodes.
+    Value,
+    Bool,
+    /// `true`, `false` or `"mixed"`.
+    Checked,
+    Number,
+    /// An integer from 0.
+    Count,
+    /// An integer from 1, such as `pos` and `level`.
+    Ordinal,
+    Id,
+    Ids,
+    Actions,
+    CustomActions,
+    Live,
+    Sel,
+    Bounds,
 }
 
-/// Check one node of an update, and make its text safe.
-fn clean_node(mut node: Map<String, Value>) -> Option<(u32, Map<String, Value>)> {
-    let id = node_id(node.get("id")?)?;
-    if !node.get("role")?.is_string() {
-        return None;
+fn field(key: &str) -> Option<Field> {
+    Some(match key {
+        "active" => Field::Id,
+        "label" | "description" | "placeholder" | "lang" => Field::Text(MAX_LABEL),
+        "value" => Field::Value,
+        "labelled_by" | "described_by" | "controls" => Field::Ids,
+        "actions" => Field::Actions,
+        "custom_actions" => Field::CustomActions,
+        "selected" | "expanded" | "pressed" | "busy" | "disabled" | "hidden" | "required"
+        | "invalid" | "multiline" | "multiselectable" | "readonly" => Field::Bool,
+        "checked" => Field::Checked,
+        "num" | "min" | "max" | "step" => Field::Number,
+        "size" | "rows" | "cols" | "row" | "col" => Field::Count,
+        "pos" | "level" => Field::Ordinal,
+        "live" => Field::Live,
+        "sel" => Field::Sel,
+        "bounds" => Field::Bounds,
+        _ => return None,
+    })
+}
+
+/// A string within `limit` bytes, made safe. `Err` if it breaks a limit or
+/// has a control character, which costs the whole update (spec §12.1).
+fn clean_text(text: &str, limit: usize, keep_lines: bool) -> Result<Value, Rejection> {
+    if text.len() > limit {
+        return Err(Rejection::Invalid);
     }
-    if id_list(&node, "children").len() > MAX_CHILDREN {
-        return None;
+    clean(text, keep_lines)
+        .map(Value::String)
+        .ok_or(Rejection::Invalid)
+}
+
+/// One field of a node as zellij passes it on: `Ok(None)` if it can't be
+/// used and is to be left out. The composed tree goes to terminals that
+/// reject a whole update for one bad field, so a field zellij can't vouch
+/// for must not reach them, or one pane's program would take every pane's
+/// tree away. Leaving out just the field keeps the rest of that pane's.
+fn check_field(kind: Field, value: &Value, keep_lines: bool) -> Result<Option<Value>, Rejection> {
+    let checked = match (kind, value) {
+        (Field::Text(limit), Value::String(text)) => Some(clean_text(text, limit, false)?),
+        (Field::Value, Value::String(text)) => Some(clean_text(text, MAX_VALUE, keep_lines)?),
+        (Field::Bool, Value::Bool(_)) => Some(value.clone()),
+        (Field::Checked, Value::Bool(_)) => Some(value.clone()),
+        (Field::Checked, Value::String(s)) if s == "mixed" => Some(value.clone()),
+        (Field::Number, Value::Number(_)) => Some(value.clone()),
+        (Field::Count, _) => count(value).map(Value::from),
+        (Field::Ordinal, _) => count(value).filter(|n| *n >= 1).map(Value::from),
+        (Field::Id, _) => node_id(value).map(Value::from),
+        (Field::Ids, Value::Array(ids)) => Some(ids.iter().filter_map(node_id).collect()),
+        (Field::Actions, Value::Array(actions)) => {
+            let mut kept = vec![];
+            for action in actions {
+                if let Value::String(action) = action {
+                    let action = clean_text(action, MAX_LABEL, false)?;
+                    let known = |name: &str| {
+                        NUMERIC_ACTIONS.contains(&name) || TEXT_ACTIONS.contains(&name)
+                    };
+                    if action.as_str().is_some_and(known) {
+                        kept.push(action);
+                    }
+                }
+            }
+            Some(Value::Array(kept))
+        },
+        (Field::CustomActions, Value::Array(actions)) => {
+            if actions.len() > MAX_CUSTOM_ACTIONS {
+                return Err(Rejection::Invalid);
+            }
+            let mut kept = vec![];
+            for action in actions {
+                let id = action
+                    .get("id")
+                    .and_then(count)
+                    .filter(|id| (1..=u16::MAX as u32).contains(id));
+                if let (Some(id), Some(Value::String(label))) = (id, action.get("label")) {
+                    let label = clean_text(label, MAX_LABEL, false)?;
+                    kept.push(serde_json::json!({"id": id, "label": label}));
+                }
+            }
+            Some(Value::Array(kept))
+        },
+        (Field::Live, Value::String(live)) => ["off", "polite", "assertive"]
+            .contains(&live.as_str())
+            .then(|| value.clone()),
+        (Field::Sel, Value::Object(sel)) => {
+            match (
+                sel.get("anchor").and_then(count),
+                sel.get("focus").and_then(count),
+            ) {
+                (Some(anchor), Some(focus)) => {
+                    Some(serde_json::json!({"anchor": anchor, "focus": focus}))
+                },
+                _ => None,
+            }
+        },
+        (Field::Bounds, Value::Array(b)) if b.len() == 4 => {
+            let at = |i: usize| integer(&b[i]).filter(|n| n.abs() <= 65535);
+            let size = |i: usize| integer(&b[i]).filter(|n| (0..=65535).contains(n));
+            match (at(0), at(1), size(2), size(3)) {
+                (Some(col), Some(row), Some(cols), Some(rows)) => {
+                    Some(serde_json::json!([col, row, cols, rows]))
+                },
+                _ => None,
+            }
+        },
+        _ => None,
+    };
+    Ok(checked)
+}
+
+/// Check one node of an update, and make its text safe. Fields that can't
+/// be used are left out, including those the spec doesn't define (§7.3
+/// has terminals ignore them anyway). Only what the tree's structure
+/// depends on, a limit or a control character rejects the update.
+fn clean_node(node: &Map<String, Value>) -> Result<(u32, Map<String, Value>), Rejection> {
+    let id = node.get("id").and_then(node_id).ok_or(Rejection::Invalid)?;
+    let children = match node.get("children") {
+        None | Some(Value::Null) => vec![],
+        Some(Value::Array(children)) => children
+            .iter()
+            .map(|child| node_id(child).ok_or(Rejection::Invalid))
+            .collect::<Result<Vec<_>, _>>()?,
+        Some(_) => return Err(Rejection::Invalid),
+    };
+    if children.len() > MAX_CHILDREN {
+        return Err(Rejection::Invalid);
     }
+    let role = match node.get("role") {
+        Some(Value::String(role)) => clean_text(role, MAX_LABEL, false)?,
+        _ => Value::from("generic"),
+    };
     let keep_lines = node.get("multiline") == Some(&Value::Bool(true))
         || matches!(
-            node.get("role").and_then(|r| r.as_str()),
+            role.as_str(),
             Some("document" | "code" | "log" | "terminal")
         );
-    for key in ["label", "description", "placeholder", "lang"] {
-        clean_field(&mut node, key, MAX_LABEL, false)?;
+    let mut cleaned = Map::new();
+    cleaned.insert("id".into(), id.into());
+    cleaned.insert("role".into(), role);
+    if !children.is_empty() {
+        cleaned.insert("children".into(), children.into());
     }
-    clean_field(&mut node, "value", MAX_VALUE, keep_lines)?;
-    if let Some(Value::Array(actions)) = node.get_mut("custom_actions") {
-        if actions.len() > MAX_CUSTOM_ACTIONS {
-            return None;
+    for (key, value) in node {
+        if let Some(kind) = field(key) {
+            if let Some(value) = check_field(kind, value, keep_lines)? {
+                cleaned.insert(key.clone(), value);
+            }
         }
-        for action in actions {
-            clean_field(action.as_object_mut()?, "label", MAX_LABEL, false)?;
-        }
     }
-    if node.get("protected") == Some(&Value::Bool(true)) {
-        node.remove("value");
-        node.remove("sel");
+    // Any mistake in `protected` counts as true, so it can't expose a
+    // secret (spec §12.3).
+    let protected = !matches!(
+        node.get("protected"),
+        None | Some(Value::Null | Value::Bool(false))
+    );
+    if protected {
+        cleaned.insert("protected".into(), true.into());
+        cleaned.remove("value");
+        cleaned.remove("sel");
     }
-    Some((id, node))
+    Ok((id, cleaned))
 }
 
 impl Tree {
+    /// The rows of its pane an inline program's tree describes, given the
+    /// row the pane's cursor is on (spec §7.5). `None` for fullscreen
+    /// programs, and for a region that would start above the pane.
+    pub fn region_rows(&self, cursor_row: usize) -> Option<std::ops::Range<usize>> {
+        let (rows, cursor) = self.region?;
+        let top = cursor_row.checked_sub(cursor.unwrap_or(rows.saturating_sub(1)))?;
+        Some(top..top + rows)
+    }
+
     /// Apply an update payload (spec §8.3). On error the tree is unchanged.
     pub fn apply(&mut self, update: &Map<String, Value>, full: bool) -> Result<(), Rejection> {
-        let seq = update
-            .get("seq")
-            .and_then(|s| s.as_u64())
+        // What can't be used counts as absent, unless the tree depends on
+        // it (spec §8.6 as drafted).
+        let get = |key: &str| update.get(key).filter(|v| !v.is_null());
+        let seq = get("seq")
+            .and_then(integer)
+            .and_then(|seq| u64::try_from(seq).ok())
             .ok_or(Rejection::Invalid)?;
         if !full && Some(seq) != self.seq.checked_add(1) {
             return Err(Rejection::Seq);
         }
-        if full
-            && !["root", "focus", "name"]
-                .iter()
-                .all(|k| update.contains_key(*k))
-        {
-            return Err(Rejection::Invalid);
-        }
         let mut next = if full { Tree::default() } else { self.clone() };
         next.seq = seq;
-        if let Some(root) = update.get("root") {
-            next.root = node_id(root).ok_or(Rejection::Invalid)?;
+        match get("root") {
+            Some(root) => next.root = node_id(root).ok_or(Rejection::Invalid)?,
+            None if full => return Err(Rejection::Invalid),
+            None => {},
         }
-        if let Some(focus) = update.get("focus") {
-            next.focus = node_id(focus).ok_or(Rejection::Invalid)?;
+        // A focus that names no node falls back to the root below.
+        match get("focus").and_then(integer) {
+            Some(focus) => next.focus = u32::try_from(focus).unwrap_or(0),
+            None if full => return Err(Rejection::Invalid),
+            None => {},
         }
-        if let Some(name) = update.get("name").and_then(|n| n.as_str()) {
-            next.name = Some(name)
-                .filter(|name| name.len() <= MAX_LABEL)
-                .and_then(|name| clean(name, false))
-                .ok_or(Rejection::Invalid)?;
+        match get("name") {
+            Some(Value::String(name)) => {
+                next.name = Some(name.as_str())
+                    .filter(|name| name.len() <= MAX_LABEL)
+                    .and_then(|name| clean(name, false))
+                    .ok_or(Rejection::Invalid)?;
+            },
+            _ if full => return Err(Rejection::Invalid),
+            _ => {},
         }
-        if let Some(presentation) = update.get("presentation").and_then(|p| p.as_str()) {
-            next.presentation = presentation.to_owned();
+        match get("presentation").and_then(|p| p.as_str()) {
+            Some(p @ ("replace" | "supplement")) => next.presentation = p.to_owned(),
+            _ => {},
         }
         match update.get("region") {
             Some(Value::Null) => next.region = None,
             Some(Value::Object(region)) => {
                 let rows = region
                     .get("rows")
-                    .and_then(|r| r.as_u64())
-                    .ok_or(Rejection::Invalid)?;
-                let cursor = region.get("cursor").and_then(|c| c.as_u64());
-                next.region = Some((rows as usize, cursor.map(|c| c as usize)));
+                    .and_then(count)
+                    .filter(|rows| (1..=65535).contains(rows));
+                if let Some(rows) = rows {
+                    let cursor = region
+                        .get("cursor")
+                        .and_then(count)
+                        .filter(|cursor| *cursor < rows);
+                    next.region = Some((rows as usize, cursor.map(|c| c as usize)));
+                }
             },
             _ => {},
         }
-        for node in update
-            .get("nodes")
-            .and_then(|n| n.as_array())
-            .into_iter()
-            .flatten()
-        {
-            let node = node.as_object().ok_or(Rejection::Invalid)?.clone();
-            let (id, node) = clean_node(node).ok_or(Rejection::Invalid)?;
+        let list = |key: &str| match get(key) {
+            None => Ok(&[][..]),
+            Some(Value::Array(list)) => Ok(list.as_slice()),
+            Some(_) => Err(Rejection::Invalid),
+        };
+        let mut sent = HashSet::new();
+        for node in list("nodes")? {
+            let (id, node) = clean_node(node.as_object().ok_or(Rejection::Invalid)?)?;
+            if !sent.insert(id) {
+                return Err(Rejection::Invalid);
+            }
             next.nodes.insert(id, Arc::new(node));
         }
-        for id in update
-            .get("removed")
-            .and_then(|r| r.as_array())
-            .into_iter()
-            .flatten()
-            .filter_map(node_id)
-        {
-            next.nodes.remove(&id);
+        for id in list("removed")? {
+            let id = integer(id).ok_or(Rejection::Invalid)?;
+            if let Ok(id) = u32::try_from(id) {
+                next.nodes.remove(&id);
+            }
         }
         // Walk from the root: every child must exist and have one parent,
         // and whatever isn't reached is dropped.
@@ -327,8 +505,22 @@ pub struct PaneSession {
     /// A demand is outstanding and incremental updates are ignored until
     /// a full one arrives (spec §8.4).
     awaiting_full: bool,
+    /// When to send `demand` again if no full tree has come (spec §8.4).
+    retry: Option<Retry>,
+    /// Full trees rejected this session.
+    rejected_full: u8,
+    /// The pane's foreground process group when the session started, so
+    /// zellij can tell when the program that enabled it has gone (§6.5).
+    process_group: Option<i32>,
     assembly: Option<Assembly>,
     pub announcements: Vec<Announcement>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Retry {
+    at: Instant,
+    /// How long to wait after `at` for the retry after that.
+    then: Duration,
 }
 
 impl PaneSession {
@@ -397,6 +589,8 @@ impl PaneSession {
         if !self.enabled {
             return None;
         }
+        // Only demands that resynchronise are asked again (spec §8.4).
+        self.retry = None;
         if wanted {
             self.awaiting_full = true;
             Some(demand_bytes())
@@ -404,6 +598,46 @@ impl PaneSession {
             self.awaiting_full = false;
             Some(idle_bytes())
         }
+    }
+
+    /// The pane's foreground process group, sampled as its output comes
+    /// in. The first one seen is the program's. When another takes over,
+    /// such as the shell after the program crashed, the session ends
+    /// (spec §6.5), so a dead program's tree can't hide the shell.
+    pub fn check_process_group(&mut self, current: Option<i32>) {
+        let Some(current) = current.filter(|_| self.enabled) else {
+            return;
+        };
+        match self.process_group {
+            None => self.process_group = Some(current),
+            Some(owner) if owner != current => {
+                log::debug!("osc508: the program that enabled the session has gone");
+                self.end();
+            },
+            Some(_) => {},
+        }
+    }
+
+    /// When [`Self::poll_retry`] next has something to send.
+    pub fn next_retry(&self) -> Option<Instant> {
+        self.retry
+            .filter(|_| self.enabled && self.wanted)
+            .map(|retry| retry.at)
+    }
+
+    /// `demand` again, if a full tree is overdue (spec §8.4).
+    pub fn poll_retry(&mut self, now: Instant) -> Option<Vec<u8>> {
+        let retry = self.retry.filter(|retry| now >= retry.at)?;
+        if !self.enabled || !self.wanted {
+            self.retry = None;
+            return None;
+        }
+        self.awaiting_full = true;
+        self.retry = Some(Retry {
+            at: now + retry.then,
+            then: (retry.then * 2).min(RETRY_LONGEST),
+        });
+        Some(resync_bytes())
     }
 
     /// An `OSC 508` from the pane. `params` are the `;`-separated fields
@@ -442,6 +676,12 @@ impl PaneSession {
                 vec![]
             },
             "update" => {
+                if full {
+                    // A full tree is on its way: give it time to arrive.
+                    if let Some(retry) = &mut self.retry {
+                        retry.at = retry.at.max(Instant::now() + RETRY_FIRST);
+                    }
+                }
                 let Some(base64) = self.reassemble(group, index, more, full, payload) else {
                     return vec![];
                 };
@@ -537,6 +777,7 @@ impl PaneSession {
                 self.generation += 1;
                 if full {
                     self.awaiting_full = false;
+                    self.retry = None;
                 }
                 vec![]
             },
@@ -547,6 +788,10 @@ impl PaneSession {
                     return vec![];
                 }
                 self.awaiting_full = true;
+                self.retry = Some(Retry {
+                    at: Instant::now() + RETRY_FIRST,
+                    then: RETRY_FIRST * 2,
+                });
                 vec![resync_bytes()]
             },
             Err(reason) => {
@@ -555,6 +800,17 @@ impl PaneSession {
                 log::debug!("osc508: rejected full update ({:?})", reason);
                 if self.tree.take().is_some() {
                     self.generation += 1;
+                }
+                // Ignore the incremental updates that build on it, and ask
+                // once more later, at most three times (spec §8.4).
+                self.awaiting_full = true;
+                self.retry = None;
+                if self.wanted && self.rejected_full < MAX_REJECTED_FULL {
+                    self.rejected_full += 1;
+                    self.retry = Some(Retry {
+                        at: Instant::now() + RETRY_AFTER_REJECTED_FULL,
+                        then: RETRY_FIRST,
+                    });
                 }
                 vec![]
             },
@@ -641,6 +897,14 @@ pub struct TabView {
     pub active: bool,
 }
 
+/// A pane's visible text, and where its cursor is in it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PaneText {
+    pub text: String,
+    /// The cursor, in code points into `text` (spec §7.8).
+    pub caret: Option<usize>,
+}
+
 pub struct PaneView<'a> {
     pub id: PaneId,
     pub title: String,
@@ -650,8 +914,9 @@ pub struct PaneView<'a> {
     pub rows: usize,
     pub cursor_row: Option<usize>,
     pub session: Option<&'a PaneSession>,
-    /// The pane's visible text, for panes without a tree.
-    pub text: Option<String>,
+    /// The pane's text, leaving out these rows. Only called for panes
+    /// whose text goes into the tree, since reading it isn't free.
+    pub text: Box<dyn Fn(Option<std::ops::Range<usize>>) -> PaneText + 'a>,
 }
 
 /// What a composed node stands for, so actions can be routed back.
@@ -662,6 +927,8 @@ pub enum Key {
     Tab(usize),
     TabPanel,
     Pane(PaneId),
+    /// The text of a pane whose tree is a `supplement`.
+    PaneText(PaneId),
     Node(PaneId, u32),
 }
 
@@ -721,7 +988,7 @@ pub enum Routed {
     FocusPane(PaneId),
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct ClientState {
     /// The client's terminal said it supports OSC 508.
     supported: bool,
@@ -730,13 +997,44 @@ struct ClientState {
     /// The next update must be a full tree.
     need_full: bool,
     sent_tree: bool,
+    /// Incremental updates went out since the last full one.
+    sent_incremental: bool,
+    /// Times the terminal asked to resynchronise after incremental updates.
+    resyncs: u8,
+    /// Send only full updates from now on (spec §8.4).
+    full_only: bool,
     seq: u64,
     focus: u32,
     last: Nodes,
+    /// The terminal's limits (spec §5.1), the minimums until it says.
     chunk: usize,
+    max_msg: usize,
+    max_nodes: usize,
     next_group: u32,
     /// The nodes of the last composed tree, by composed id.
     keys: HashSet<u32>,
+}
+
+impl Default for ClientState {
+    fn default() -> Self {
+        ClientState {
+            supported: false,
+            demand: false,
+            need_full: false,
+            sent_tree: false,
+            sent_incremental: false,
+            resyncs: 0,
+            full_only: false,
+            seq: 0,
+            focus: 0,
+            last: Nodes::new(),
+            chunk: MIN_CHUNK_KIB * 1024,
+            max_msg: MIN_MSG_KIB * 1024,
+            max_nodes: MIN_NODES,
+            next_group: 0,
+            keys: HashSet::new(),
+        }
+    }
 }
 
 /// Composed nodes by composed id. Those that didn't change since the last
@@ -777,6 +1075,8 @@ struct GraftKey {
 struct Graft {
     key: GraftKey,
     root: u32,
+    /// The composed id of the program's focus, if it was kept.
+    focus: Option<u32>,
     nodes: Vec<(u32, Arc<Value>)>,
 }
 
@@ -795,8 +1095,13 @@ pub struct Mux {
 pub enum FromHost {
     Capabilities {
         chunk_kib: usize,
+        msg_kib: usize,
+        nodes: usize,
     },
-    Demand,
+    Demand {
+        /// Reason 1: the terminal rejected an update (spec §8.4).
+        resync: bool,
+    },
     Idle,
     Action {
         node: u32,
@@ -819,11 +1124,18 @@ impl FromHost {
                 .map(|x| x.parse())
                 .collect::<Result<_, _>>()
                 .ok()?;
+            let limit = |i: usize, minimum: usize| {
+                p.get(i).map_or(minimum, |n| usize::from(*n).max(minimum))
+            };
             return match p.first()? {
                 1 => Some(FromHost::Capabilities {
-                    chunk_kib: p.get(2).map_or(CHUNK_KIB, |kib| usize::from(*kib)),
+                    chunk_kib: limit(2, MIN_CHUNK_KIB),
+                    msg_kib: limit(3, MIN_MSG_KIB),
+                    nodes: limit(4, MIN_NODES),
                 }),
-                2 => Some(FromHost::Demand),
+                2 => Some(FromHost::Demand {
+                    resync: p.get(1) == Some(&1),
+                }),
                 3 => Some(FromHost::Idle),
                 4 => Some(FromHost::Action {
                     node: u32::from(*p.get(1)?) << 16 | u32::from(*p.get(2)?),
@@ -862,6 +1174,51 @@ impl FromHost {
     }
 }
 
+/// A pane's text as the `value` of a `terminal` node: the end of it, if
+/// it's too long, since that's where the prompt and the newest output are.
+fn terminal_value(pane_text: PaneText) -> (String, Option<usize>) {
+    // Control characters become spaces rather than going, and overrides
+    // become U+200B (spec §12.1), so the caret still lines up.
+    let text: Vec<char> = pane_text
+        .text
+        .chars()
+        .map(|c| match c {
+            '\n' | '\t' => c,
+            c if c.is_control() => ' ',
+            '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' => '\u{200B}',
+            c => c,
+        })
+        .collect();
+    let mut start = text.len();
+    let mut bytes = 0;
+    while start > 0 && bytes + text[start - 1].len_utf8() <= MAX_VALUE {
+        start -= 1;
+        bytes += text[start].len_utf8();
+    }
+    let caret = pane_text
+        .caret
+        .and_then(|caret| caret.checked_sub(start))
+        .filter(|caret| *caret <= text.len() - start);
+    (text[start..].iter().collect(), caret)
+}
+
+fn terminal_node(id: u32, label: &str, pane_text: PaneText, bounds: Option<[usize; 4]>) -> Value {
+    let (value, caret) = terminal_value(pane_text);
+    let mut node = serde_json::json!({
+        "id": id, "role": "terminal",
+        "label": sanitize(label, false),
+        "value": value, "multiline": true, "readonly": true,
+    });
+    if let Some(caret) = caret {
+        node["sel"] = serde_json::json!({"anchor": caret, "focus": caret});
+    }
+    if let Some(bounds) = bounds {
+        node["bounds"] = serde_json::json!(bounds);
+        node["actions"] = serde_json::json!(["click"]);
+    }
+    node
+}
+
 impl Mux {
     fn id(&mut self, key: Key) -> u32 {
         if let Some(id) = self.ids.get(&key) {
@@ -875,10 +1232,7 @@ impl Mux {
     }
 
     pub fn add_client(&mut self, client: u32) {
-        self.clients.entry(client).or_insert_with(|| ClientState {
-            chunk: CHUNK_KIB * 1024,
-            ..Default::default()
-        });
+        self.clients.entry(client).or_default();
     }
 
     pub fn remove_client(&mut self, client: u32) {
@@ -897,14 +1251,26 @@ impl Mux {
     pub fn from_host(&mut self, client: u32, message: FromHost) -> Option<Routed> {
         self.add_client(client);
         match message {
-            FromHost::Capabilities { chunk_kib } => {
+            FromHost::Capabilities {
+                chunk_kib,
+                msg_kib,
+                nodes,
+            } => {
                 let state = self.clients.get_mut(&client)?;
                 state.supported = true;
-                state.chunk = chunk_kib.max(CHUNK_KIB) * 1024;
+                state.chunk = chunk_kib * 1024;
+                state.max_msg = msg_kib * 1024;
+                state.max_nodes = nodes;
                 None
             },
-            FromHost::Demand => {
+            FromHost::Demand { resync } => {
                 let state = self.clients.get_mut(&client)?;
+                if resync && state.sent_incremental {
+                    // An incremental update of ours was rejected. After
+                    // three of those, send only full trees (spec §8.4).
+                    state.resyncs = state.resyncs.saturating_add(1);
+                    state.full_only |= state.resyncs >= 3;
+                }
                 state.supported = true;
                 state.demand = true;
                 state.need_full = true;
@@ -967,25 +1333,52 @@ impl Mux {
         if !self.client_wants_trees(client) {
             return vec![];
         }
-        let any_tree = view
-            .panes
-            .iter()
-            .any(|p| p.session.is_some_and(|s| s.tree.is_some()));
-        if !any_tree {
-            // Nothing structured to show: hand the client's terminal back
-            // its own cell exposure (spec §4 `clear`).
-            return match self.clients.get_mut(&client) {
-                Some(state) if state.sent_tree => {
-                    state.sent_tree = false;
-                    state.need_full = true;
-                    state.last.clear();
-                    state.keys.clear();
-                    b"\x1b]508;t=clear\x1b\\".to_vec()
+        // Panes whose trees are left out, so the composed tree stays
+        // within the terminal's limits (spec §5.1). They show as text.
+        let mut left_out: HashSet<PaneId> = HashSet::new();
+        loop {
+            let (nodes, focus, grafted) = self.build(client, view, &left_out);
+            if grafted.is_empty() {
+                // Nothing structured to show: hand the client's terminal
+                // back its own cell exposure (spec §4 `clear`).
+                return self.clear(client);
+            }
+            match self.encode(client, nodes, focus) {
+                Some(bytes) => return bytes,
+                None => {
+                    // Too big for one message: leave out the largest tree.
+                    let largest = grafted
+                        .iter()
+                        .max_by_key(|(_, count)| *count)
+                        .map(|(pane, _)| *pane);
+                    left_out.extend(largest);
                 },
-                _ => vec![],
-            };
+            }
         }
+    }
 
+    fn clear(&mut self, client: u32) -> Vec<u8> {
+        match self.clients.get_mut(&client) {
+            Some(state) if state.sent_tree => {
+                state.sent_tree = false;
+                state.need_full = true;
+                state.last.clear();
+                state.keys.clear();
+                b"\x1b]508;t=clear\x1b\\".to_vec()
+            },
+            _ => vec![],
+        }
+    }
+
+    /// The composed tree's nodes and focus, and the panes whose trees are
+    /// in it with how many nodes each brought.
+    fn build(
+        &mut self,
+        client: u32,
+        view: &View,
+        left_out: &HashSet<PaneId>,
+    ) -> (Nodes, u32, Vec<(PaneId, usize)>) {
+        let max_nodes = self.clients.get(&client).map_or(MIN_NODES, |c| c.max_nodes);
         let mut nodes: Nodes = HashMap::new();
         let root = self.id(Key::Root);
         let tablist = self.id(Key::TabList);
@@ -1017,52 +1410,86 @@ impl Mux {
             Arc::new(serde_json::json!({"id": tablist, "role": "tablist", "label": "Tabs", "children": tab_ids})),
         );
 
+        // What's left for the panes' own trees once zellij's nodes are in:
+        // the root, the tab list, the tabs, the tab panel, and up to two
+        // nodes per pane. The focused pane gets the first chance to fit.
+        let mut room = max_nodes.saturating_sub(nodes.len() + 2 + 2 * view.panes.len());
+        let mut order: Vec<&PaneView> = view.panes.iter().collect();
+        order.sort_by_key(|pane| view.focused != Some(pane.id));
+        let mut fits: HashSet<PaneId> = HashSet::new();
+        let mut grafted = vec![];
+        for pane in order {
+            if left_out.contains(&pane.id) {
+                continue;
+            }
+            let Some((session, tree)) = pane.session.and_then(|s| Some((s, s.tree.as_ref()?)))
+            else {
+                continue;
+            };
+            let count = self.graft(pane, session, tree).nodes.len();
+            if count <= room {
+                room -= count;
+                fits.insert(pane.id);
+                grafted.push((pane.id, count));
+            } else {
+                log::debug!("osc508: a pane's tree of {} nodes doesn't fit", count);
+            }
+        }
+
         let mut pane_ids = vec![];
         for pane in &view.panes {
             let wrapper = self.id(Key::Pane(pane.id));
             pane_ids.push(Value::from(wrapper));
             let pane_bounds = [pane.x, pane.y, pane.cols, pane.rows];
             let focused = view.focused == Some(pane.id);
-            match pane.session.and_then(|s| s.tree.as_ref().map(|t| (s, t))) {
-                Some((session, tree)) => {
-                    let grafted = self.graft(pane, session, tree, &mut nodes);
-                    let label = if tree.name.is_empty() {
-                        pane.title.clone()
-                    } else {
-                        tree.name.clone()
-                    };
-                    nodes.insert(
-                        wrapper,
-                        Arc::new(serde_json::json!({
-                            "id": wrapper, "role": "group",
-                            "label": sanitize(&label, false),
-                            "children": [grafted],
-                            "bounds": pane_bounds,
-                            "actions": ["click"],
-                        })),
-                    );
-                    if focused {
-                        focus = self.id(Key::Node(pane.id, tree.focus));
-                    }
-                },
-                None => {
-                    let value = pane.text.clone().unwrap_or_default();
-                    let value: String =
-                        sanitize(&value, true).chars().take(MAX_VALUE / 4).collect();
-                    nodes.insert(
-                        wrapper,
-                        Arc::new(serde_json::json!({
-                            "id": wrapper, "role": "terminal",
-                            "label": sanitize(&pane.title, false),
-                            "value": value, "multiline": true, "readonly": true,
-                            "bounds": pane_bounds,
-                            "actions": ["click"],
-                        })),
-                    );
-                    if focused {
-                        focus = wrapper;
-                    }
-                },
+            let tree = pane
+                .session
+                .and_then(|s| s.tree.as_ref())
+                .filter(|_| fits.contains(&pane.id));
+            let Some(tree) = tree else {
+                let text = (pane.text)(None);
+                nodes.insert(
+                    wrapper,
+                    Arc::new(terminal_node(wrapper, &pane.title, text, Some(pane_bounds))),
+                );
+                if focused {
+                    focus = wrapper;
+                }
+                continue;
+            };
+            let Some(graft) = self.grafts.get(&pane.id) else {
+                continue;
+            };
+            let (grafted_root, grafted_focus) = (graft.root, graft.focus);
+            nodes.extend(graft.nodes.iter().cloned());
+            let mut children = vec![grafted_root];
+            if tree.presentation == "supplement" {
+                // The program's text still matters as text (spec §11.3),
+                // and the composed tree replaces all of zellij's: keep the
+                // pane's text beside the tree, less the rows it describes.
+                let id = self.id(Key::PaneText(pane.id));
+                let skip = pane.cursor_row.and_then(|row| tree.region_rows(row));
+                let text = (pane.text)(skip);
+                nodes.insert(id, Arc::new(terminal_node(id, "Terminal", text, None)));
+                children.insert(0, id);
+            }
+            let label = if tree.name.is_empty() {
+                pane.title.clone()
+            } else {
+                tree.name.clone()
+            };
+            nodes.insert(
+                wrapper,
+                Arc::new(serde_json::json!({
+                    "id": wrapper, "role": "group",
+                    "label": sanitize(&label, false),
+                    "children": children,
+                    "bounds": pane_bounds,
+                    "actions": ["click"],
+                })),
+            );
+            if focused {
+                focus = grafted_focus.unwrap_or(grafted_root);
             }
         }
         nodes.insert(
@@ -1076,12 +1503,15 @@ impl Mux {
                 "label": format!("zellij session {}", sanitize(&view.session_name, false)),
                 "children": [tablist, tabpanel]})),
         );
+        (nodes, focus, grafted)
+    }
 
-        let Some(state) = self.clients.get_mut(&client) else {
-            return vec![];
-        };
-        state.keys = nodes.keys().copied().collect();
-        let full = state.need_full || !state.sent_tree;
+    /// The update that brings the client's terminal from the last tree to
+    /// `nodes`, or `None` if it's bigger than the terminal takes.
+    fn encode(&mut self, client: u32, nodes: Nodes, focus: u32) -> Option<Vec<u8>> {
+        let root = self.id(Key::Root);
+        let state = self.clients.get_mut(&client)?;
+        let full = state.need_full || !state.sent_tree || state.full_only;
         let is_same = |id: &u32, node: &Arc<Value>| {
             state
                 .last
@@ -1094,11 +1524,12 @@ impl Mux {
             .map(|(_, node)| node.as_ref())
             .collect();
         if changed.is_empty() && focus == state.focus {
-            return vec![];
+            state.keys = nodes.keys().copied().collect();
+            return Some(vec![]);
         }
-        state.seq = if full { 1 } else { state.seq + 1 };
+        let seq = if full { 1 } else { state.seq + 1 };
         let update = Update {
-            seq: state.seq,
+            seq,
             full: full.then_some(true),
             root: full.then_some(root),
             name: full.then_some("zellij"),
@@ -1107,10 +1538,17 @@ impl Mux {
             nodes: changed,
         };
         let json = serde_json::to_vec(&update).unwrap_or_default();
+        if json.len() > state.max_msg {
+            log::debug!("osc508: a {} byte update is too big", json.len());
+            return None;
+        }
+        state.keys = nodes.keys().copied().collect();
+        state.seq = seq;
         state.focus = focus;
         state.last = nodes;
         state.need_full = false;
         state.sent_tree = true;
+        state.sent_incremental = !full;
         let group = state.next_group;
         state.next_group = state.next_group.wrapping_add(1) & 0x7fff_ffff;
         log::debug!(
@@ -1119,25 +1557,25 @@ impl Mux {
             if full { "full" } else { "incremental" },
             json.len()
         );
-        sequences("update", full, &encode(&json), group, state.chunk)
+        Some(sequences(
+            "update",
+            full,
+            &encode(&json),
+            group,
+            state.chunk,
+        ))
     }
 
-    /// Copy one pane's tree into the composed tree under remapped ids.
-    /// Returns the composed id of the pane's root.
-    fn graft(
-        &mut self,
-        pane: &PaneView,
-        session: &PaneSession,
-        tree: &Tree,
-        nodes: &mut Nodes,
-    ) -> u32 {
+    /// Copy one pane's tree under remapped ids, unless the copy from an
+    /// earlier frame still holds.
+    fn graft(&mut self, pane: &PaneView, session: &PaneSession, tree: &Tree) -> &Graft {
         // Where the program's bounds start, in zellij's own cells.
         let origin_row = match tree.region {
             None => Some(pane.y),
-            Some((rows, cursor)) => pane.cursor_row.and_then(|row| {
-                let k = cursor.unwrap_or(rows.saturating_sub(1));
-                (pane.y + row).checked_sub(k)
-            }),
+            Some(_) => pane
+                .cursor_row
+                .and_then(|row| tree.region_rows(row))
+                .map(|rows| pane.y + rows.start),
         };
         let key = GraftKey {
             generation: session.generation,
@@ -1146,14 +1584,30 @@ impl Mux {
             area: [pane.x, pane.y, pane.cols, pane.rows],
             origin_row,
         };
-        if let Some(graft) = self.grafts.get(&pane.id).filter(|graft| graft.key == key) {
-            nodes.extend(graft.nodes.iter().cloned());
-            return graft.root;
+        if self
+            .grafts
+            .get(&pane.id)
+            .is_some_and(|graft| graft.key == key)
+        {
+            return &self.grafts[&pane.id];
         }
-        // Programs can send any number; what doesn't fit isn't a position.
-        let cells = |v: &Value| v.as_i64().filter(|n| i32::try_from(*n).is_ok());
-        let mut grafted = Vec::with_capacity(tree.nodes.len());
-        for (local, node) in &tree.nodes {
+        // zellij's root, tab panel and pane group sit above the program's
+        // root, so nodes deeper than this would put the composed tree over
+        // the depth every terminal takes (spec §13). They're cut off.
+        let mut depth: HashMap<u32, usize> = HashMap::from([(tree.root, 1)]);
+        let mut queue = VecDeque::from([tree.root]);
+        while let Some(id) = queue.pop_front() {
+            if depth[&id] == MAX_DEPTH - 3 {
+                continue;
+            }
+            for child in id_list(&tree.nodes[&id], "children") {
+                depth.insert(child, depth[&id] + 1);
+                queue.push_back(child);
+            }
+        }
+        let kept = |id: &u32| depth.contains_key(id);
+        let mut grafted = Vec::with_capacity(depth.len());
+        for (local, node) in tree.nodes.iter().filter(|(id, _)| kept(id)) {
             let id = self.id(Key::Node(pane.id, *local));
             let mut node = Map::clone(node);
             node.insert("id".into(), id.into());
@@ -1161,13 +1615,19 @@ impl Mux {
                 if node.contains_key(key) {
                     let mapped: Vec<Value> = id_list(&node, key)
                         .into_iter()
+                        .filter(kept)
                         .map(|c| Value::from(self.id(Key::Node(pane.id, c))))
                         .collect();
                     node.insert(key.into(), Value::Array(mapped));
                 }
             }
-            if let Some(active) = node.get("active").and_then(node_id) {
-                node.insert("active".into(), self.id(Key::Node(pane.id, active)).into());
+            match node.get("active").and_then(node_id) {
+                Some(active) if kept(&active) => {
+                    node.insert("active".into(), self.id(Key::Node(pane.id, active)).into());
+                },
+                _ => {
+                    node.remove("active");
+                },
             }
             // Offer only what this pane can be sent (spec §10.2.7).
             if let Some(Value::Array(actions)) = node.get("actions") {
@@ -1182,12 +1642,10 @@ impl Mux {
                 node.remove("custom_actions");
             }
             // Offset bounds by the pane's position and clip them to it.
-            let bounds = node.get("bounds").and_then(|b| b.as_array()).and_then(|b| {
-                let b: Vec<i64> = b.iter().filter_map(cells).collect();
-                (b.len() == 4).then(|| (b[0], b[1], b[2], b[3]))
-            });
-            node.remove("bounds");
-            if let (Some((c, r, w, h)), Some(origin_row)) = (bounds, origin_row) {
+            let bounds = node
+                .remove("bounds")
+                .and_then(|b| serde_json::from_value::<[i64; 4]>(b).ok());
+            if let (Some([c, r, w, h]), Some(origin_row)) = (bounds, origin_row) {
                 let (px, py) = (pane.x as i64, origin_row as i64);
                 let (left, top) = ((px + c).max(pane.x as i64), (py + r).max(pane.y as i64));
                 let right = (px + c + w).min((pane.x + pane.cols) as i64);
@@ -1202,16 +1660,17 @@ impl Mux {
             grafted.push((id, Arc::new(Value::Object(node))));
         }
         let root = self.id(Key::Node(pane.id, tree.root));
-        nodes.extend(grafted.iter().cloned());
+        let focus = kept(&tree.focus).then(|| self.id(Key::Node(pane.id, tree.focus)));
         self.grafts.insert(
             pane.id,
             Graft {
                 key,
                 root,
+                focus,
                 nodes: grafted,
             },
         );
-        root
+        &self.grafts[&pane.id]
     }
 
     /// Forget composed ids no client's tree uses any more, so the maps
@@ -1416,7 +1875,7 @@ mod tests {
                     rows: 10,
                     cursor_row: None,
                     session: Some(session),
-                    text: None,
+                    text: Box::new(|_| PaneText::default()),
                 },
                 PaneView {
                     id: PaneId::Terminal(2),
@@ -1427,7 +1886,10 @@ mod tests {
                     rows: 10,
                     cursor_row: None,
                     session: None,
-                    text: Some("$ ls".into()),
+                    text: Box::new(|_| PaneText {
+                        text: "$ ls".into(),
+                        caret: Some(4),
+                    }),
                 },
             ],
             focused: Some(PaneId::Terminal(1)),
@@ -1456,7 +1918,7 @@ mod tests {
             let mut v = view(&s);
             v.panes[0].cursor_row = Some(cursor_row);
             let mut mux = Mux::default();
-            mux.from_host(5, FromHost::Demand);
+            mux.from_host(5, FromHost::Demand { resync: false });
             let update = decode_sequences(&mux.compose(5, &v));
             let nodes = update["nodes"].as_array().unwrap().clone();
             let one = nodes
@@ -1484,7 +1946,7 @@ mod tests {
         let mut s = enabled();
         s.osc(&[b"t=update:f=1", &b64(FULL)]);
         let mut mux = Mux::default();
-        mux.from_host(5, FromHost::Demand);
+        mux.from_host(5, FromHost::Demand { resync: false });
         let update = decode_sequences(&mux.compose(5, &view(&s)));
         assert_eq!(update["full"], true);
         let nodes = update["nodes"].as_array().unwrap();
@@ -1567,7 +2029,7 @@ mod tests {
         let mut s = enabled();
         s.osc(&[b"t=update:f=1", &b64(FULL)]);
         let mut mux = Mux::default();
-        mux.from_host(5, FromHost::Demand);
+        mux.from_host(5, FromHost::Demand { resync: false });
         mux.compose(5, &view(&s));
         mux.collect_garbage();
         let kept = |mux: &Mux| Arc::as_ptr(&mux.grafts[&PaneId::Terminal(1)].nodes[0].1);
@@ -1599,8 +2061,14 @@ mod tests {
 
     #[test]
     fn parses_host_messages() {
-        assert_eq!(FromHost::parse(b"\x1b[?508;2y"), Some(FromHost::Demand));
-        assert_eq!(FromHost::parse(b"\x1b[?508;2;1y"), Some(FromHost::Demand));
+        assert_eq!(
+            FromHost::parse(b"\x1b[?508;2y"),
+            Some(FromHost::Demand { resync: false })
+        );
+        assert_eq!(
+            FromHost::parse(b"\x1b[?508;2;1y"),
+            Some(FromHost::Demand { resync: true })
+        );
         assert_eq!(
             FromHost::parse(b"\x1b[?508;4;1;2;12;3y"),
             Some(FromHost::Action {
@@ -1630,6 +2098,355 @@ mod tests {
                 node: 4,
                 action: "set_value".into(),
                 payload: b"eyJ9".to_vec()
+            })
+        );
+    }
+
+    fn composed(mux: &mut Mux, view: &View) -> Vec<Value> {
+        decode_sequences(&mux.compose(5, view))["nodes"]
+            .as_array()
+            .unwrap()
+            .clone()
+    }
+
+    fn find<'a>(nodes: &'a [Value], role: &str) -> Vec<&'a Value> {
+        nodes.iter().filter(|n| n["role"] == role).collect()
+    }
+
+    #[test]
+    fn leaves_out_fields_it_cannot_vouch_for() {
+        // Each of these makes Ghostty, kitty or Box reject a whole update,
+        // so none may reach them in the composed tree.
+        for (from, to, field) in [
+            (r#""selected":true"#, r#""selected":"yes""#, "selected"),
+            (r#""selected":true"#, r#""pos":1.5"#, "pos"),
+            (r#""selected":true"#, r#""pos":0"#, "pos"),
+            (r#""selected":true"#, r#""live":"loud""#, "live"),
+            (r#""selected":true"#, r#""num":"3""#, "num"),
+            (r#""selected":true"#, r#""checked":"maybe""#, "checked"),
+            (r#""actions":["click"]"#, r#""actions":null"#, "actions"),
+            (
+                r#""selected":true"#,
+                r#""sel":{"anchor":-1,"focus":0}"#,
+                "sel",
+            ),
+            (r#""selected":true"#, r#""later":{"x":1}"#, "later"),
+            (
+                r#""bounds":[0,0,10,1]"#,
+                r#""bounds":[0,0,"10",1]"#,
+                "bounds",
+            ),
+        ] {
+            let mut s = enabled();
+            s.osc(&[b"t=update:f=1", &b64(&FULL.replacen(from, to, 1))]);
+            let node = &s.tree.as_ref().expect(to).nodes[&2];
+            assert_eq!(node.get(field), None, "{to}");
+            assert_eq!(node["label"], "one");
+        }
+        // Lists keep their good entries, numbers written with a fraction
+        // of zero are integers, and any mistake in `protected` hides the
+        // value.
+        let mut s = enabled();
+        let full = FULL.replacen(
+            r#""selected":true"#,
+            r#""actions":["click",7,"fly"],"level":2.0,"protected":"no","value":"hunter2""#,
+            1,
+        );
+        s.osc(&[b"t=update:f=1", &b64(&full)]);
+        let node = &s.tree.as_ref().unwrap().nodes[&2];
+        assert_eq!(node["actions"], serde_json::json!(["click"]));
+        assert_eq!(node["level"], serde_json::json!(2));
+        assert_eq!(node["protected"], true);
+        assert_eq!(node.get("value"), None);
+        // A control character still costs the whole update (spec §12.1).
+        let mut s = enabled();
+        s.osc(&[
+            b"t=update:f=1",
+            &b64(&FULL.replacen("one", "o\\u0007ne", 1)),
+        ]);
+        assert!(s.tree.is_none());
+    }
+
+    #[test]
+    fn cuts_off_trees_too_deep_to_compose() {
+        // 64 levels is as deep as a terminal must take, and zellij adds
+        // three of its own above the program's root.
+        let mut nodes: Vec<String> = (1..64)
+            .map(|i| format!(r#"{{"id":{i},"role":"group","children":[{}]}}"#, i + 1))
+            .collect();
+        nodes.push(r#"{"id":64,"role":"button","label":"deep"}"#.into());
+        let full = format!(
+            r#"{{"full":true,"seq":1,"root":1,"focus":64,"name":"tower","nodes":[{}]}}"#,
+            nodes.join(",")
+        );
+        let mut s = enabled();
+        s.osc(&[b"t=update:f=1", &b64(&full)]);
+        assert_eq!(s.tree.as_ref().unwrap().nodes.len(), 64);
+        let mut mux = Mux::default();
+        mux.from_host(5, FromHost::Demand { resync: false });
+        let update = decode_sequences(&mux.compose(5, &view(&s)));
+        let nodes: HashMap<u64, &Value> = update["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|n| (n["id"].as_u64().unwrap(), n))
+            .collect();
+        let mut deepest = 0;
+        let mut queue = VecDeque::from([(update["root"].as_u64().unwrap(), 1)]);
+        while let Some((id, depth)) = queue.pop_front() {
+            deepest = deepest.max(depth);
+            for child in nodes[&id]["children"].as_array().into_iter().flatten() {
+                assert!(nodes.contains_key(&child.as_u64().unwrap()));
+                queue.push_back((child.as_u64().unwrap(), depth + 1));
+            }
+        }
+        assert_eq!(deepest, MAX_DEPTH);
+        assert!(nodes.values().all(|n| n["label"] != "deep"));
+        // The focus was cut off, so it falls on the program's root.
+        assert_eq!(nodes[&update["focus"].as_u64().unwrap()]["role"], "group");
+    }
+
+    #[test]
+    fn keeps_the_end_of_a_long_pane_text_and_its_caret() {
+        let text: String = (0..2000).map(|i| format!("line {i}\n")).collect::<String>() + "$ ls";
+        let caret = text.chars().count();
+        let (value, sel) = terminal_value(PaneText {
+            text: text.clone(),
+            caret: Some(caret),
+        });
+        assert!(value.len() <= MAX_VALUE);
+        assert!(value.ends_with("line 1999\n$ ls"));
+        assert_eq!(sel, Some(value.chars().count()));
+        // A caret in the part that was cut off isn't sent.
+        let (_, sel) = terminal_value(PaneText {
+            text,
+            caret: Some(3),
+        });
+        assert_eq!(sel, None);
+        // Control characters and overrides are replaced, not removed.
+        let (value, sel) = terminal_value(PaneText {
+            text: "a\u{7}b\u{202e}c".into(),
+            caret: Some(5),
+        });
+        assert_eq!(value, "a b\u{200B}c");
+        assert_eq!(sel, Some(5));
+    }
+
+    #[test]
+    fn gives_panes_without_a_tree_their_text_and_caret() {
+        let mut s = enabled();
+        s.osc(&[b"t=update:f=1", &b64(FULL)]);
+        let mut mux = Mux::default();
+        mux.from_host(5, FromHost::Demand { resync: false });
+        let nodes = composed(&mut mux, &view(&s));
+        let shell = find(&nodes, "terminal");
+        assert_eq!(shell.len(), 1);
+        assert_eq!(shell[0]["value"], "$ ls");
+        assert_eq!(
+            shell[0]["sel"],
+            serde_json::json!({"anchor": 4, "focus": 4})
+        );
+    }
+
+    #[test]
+    fn keeps_a_supplement_panes_text_beside_its_tree() {
+        let mut s = enabled();
+        let full = FULL.replacen(
+            r#""name":"demo","#,
+            r#""name":"demo","presentation":"supplement","region":{"rows":3},"#,
+            1,
+        );
+        s.osc(&[b"t=update:f=1", &b64(&full)]);
+        let skipped = std::cell::RefCell::new(None);
+        let mut v = view(&s);
+        v.panes[0].cursor_row = Some(6);
+        v.panes[0].text = Box::new(|skip| {
+            *skipped.borrow_mut() = Some(skip);
+            PaneText {
+                text: "earlier output".into(),
+                caret: None,
+            }
+        });
+        let mut mux = Mux::default();
+        mux.from_host(5, FromHost::Demand { resync: false });
+        let update = decode_sequences(&mux.compose(5, &v));
+        assert_eq!(update["presentation"], "replace");
+        let nodes = update["nodes"].as_array().unwrap();
+        let by_id = |id: &Value| nodes.iter().find(|n| n["id"] == *id).unwrap();
+        let wrapper = nodes.iter().find(|n| n["label"] == "demo").unwrap();
+        let children = wrapper["children"].as_array().unwrap();
+        assert_eq!(by_id(&children[0])["value"], "earlier output");
+        assert_eq!(by_id(&children[1])["label"], "Results");
+        // The rows the tree describes are left out of the text.
+        assert_eq!(*skipped.borrow(), Some(Some(4..7)));
+    }
+
+    #[test]
+    fn stays_within_the_terminals_limits() {
+        // A pane may send 10,000 nodes, but the client's terminal said it
+        // holds 2,000: that pane shows as text, and the others keep theirs.
+        // Three groups of 700 options, since one node holds 2,000 children.
+        let mut nodes = vec![r#"{"id":1,"role":"listbox","children":[2,3,4]}"#.to_string()];
+        for group in 0..3 {
+            let first = 10 + group * 700;
+            let children: Vec<String> = (first..first + 700).map(|i| i.to_string()).collect();
+            nodes.push(format!(
+                r#"{{"id":{},"role":"group","children":[{}]}}"#,
+                group + 2,
+                children.join(",")
+            ));
+            nodes.extend((first..first + 700).map(|i| format!(r#"{{"id":{i},"role":"option"}}"#)));
+        }
+        let big = format!(
+            r#"{{"full":true,"seq":1,"root":1,"focus":10,"name":"big","nodes":[{}]}}"#,
+            nodes.join(",")
+        );
+        let mut s = enabled();
+        s.osc(&[b"t=update:f=1", &b64(&big)]);
+        assert!(s.tree.is_some());
+        let mut small = enabled();
+        small.osc(&[b"t=update:f=1", &b64(FULL)]);
+        let mut v = view(&s);
+        v.panes[1].session = Some(&small);
+        let mut mux = Mux::default();
+        mux.from_host(5, FromHost::parse(b"\x1b[?508;1;1;4;256;2000;7y").unwrap());
+        mux.from_host(5, FromHost::Demand { resync: false });
+        let nodes = composed(&mut mux, &v);
+        assert!(nodes.len() <= 2000);
+        assert_eq!(find(&nodes, "terminal").len(), 1);
+        assert_eq!(find(&nodes, "listbox").len(), 1);
+
+        // Too many bytes for one message has the same effect.
+        let options: Vec<String> = (2..400)
+            .map(|i| {
+                format!(
+                    r#"{{"id":{i},"role":"option","label":"{}"}}"#,
+                    "x".repeat(1000)
+                )
+            })
+            .collect();
+        let children: Vec<String> = (2..400).map(|i| i.to_string()).collect();
+        let wide = format!(
+            r#"{{"full":true,"seq":1,"root":1,"focus":2,"name":"wide","nodes":[{{"id":1,"role":"listbox","children":[{}]}},{}]}}"#,
+            children.join(","),
+            options.join(",")
+        );
+        let mut s = enabled();
+        s.osc(&[b"t=update:f=1", &b64(&wide)]);
+        let mut v = view(&s);
+        v.panes[1].session = Some(&small);
+        let mut mux = Mux::default();
+        mux.from_host(5, FromHost::Demand { resync: false });
+        let bytes = mux.compose(5, &v);
+        assert!(decode_sequences(&bytes).to_string().len() <= MIN_MSG_KIB * 1024);
+        assert_eq!(find(&composed_from(&bytes), "terminal").len(), 1);
+    }
+
+    fn composed_from(bytes: &[u8]) -> Vec<Value> {
+        decode_sequences(bytes)["nodes"].as_array().unwrap().clone()
+    }
+
+    #[test]
+    fn sends_only_full_trees_after_three_resyncs() {
+        let mut s = enabled();
+        s.osc(&[b"t=update:f=1", &b64(FULL)]);
+        let mut mux = Mux::default();
+        mux.from_host(5, FromHost::Demand { resync: false });
+        let mut v = view(&s);
+        mux.compose(5, &v);
+        for round in 0..4 {
+            v.panes[0].x = round + 1;
+            let update = decode_sequences(&mux.compose(5, &v));
+            if round < 3 {
+                assert_eq!(update.get("full"), None, "round {round}");
+                mux.from_host(5, FromHost::Demand { resync: true });
+                assert_eq!(decode_sequences(&mux.compose(5, &v))["full"], true);
+            } else {
+                assert_eq!(update["full"], true);
+            }
+        }
+    }
+
+    #[test]
+    fn asks_again_for_an_overdue_full_tree() {
+        let mut s = enabled();
+        s.set_wanted(true);
+        s.osc(&[b"t=update:f=1", &b64(FULL)]);
+        assert_eq!(s.next_retry(), None);
+        let start = Instant::now();
+        let gap = r#"{"seq":9,"nodes":[]}"#;
+        assert_eq!(s.osc(&[b"t=update", &b64(gap)]), vec![resync_bytes()]);
+        let at = |secs: u64| start + Duration::from_secs(secs);
+        assert_eq!(s.poll_retry(at(1)), None);
+        assert_eq!(s.poll_retry(at(3)), Some(resync_bytes()));
+        // Then 4 seconds later, then 8.
+        assert_eq!(s.poll_retry(at(6)), None);
+        assert_eq!(s.poll_retry(at(8)), Some(resync_bytes()));
+        assert_eq!(s.poll_retry(at(15)), None);
+        assert_eq!(s.poll_retry(at(17)), Some(resync_bytes()));
+        // A full tree ends it.
+        s.osc(&[b"t=update:f=1", &b64(FULL)]);
+        assert_eq!(s.next_retry(), None);
+        // So does losing the consumer, and no demand is sent for them.
+        s.osc(&[b"t=update", &b64(gap)]);
+        s.set_wanted(false);
+        assert_eq!(s.poll_retry(at(100)), None);
+    }
+
+    #[test]
+    fn asks_again_after_a_rejected_full_tree_only_three_times() {
+        let mut s = enabled();
+        s.set_wanted(true);
+        let broken = FULL.replacen(r#""children":[2,3]"#, r#""children":[2,3,4]"#, 1);
+        let start = Instant::now();
+        for _ in 0..3 {
+            // Never straight back (spec §8.4), but after 10 seconds.
+            assert!(s.osc(&[b"t=update:f=1", &b64(&broken)]).is_empty());
+            assert!(s.next_retry().unwrap() >= start + Duration::from_secs(10));
+            assert_eq!(
+                s.poll_retry(Instant::now() + Duration::from_secs(10)),
+                Some(resync_bytes())
+            );
+        }
+        s.osc(&[b"t=update:f=1", &b64(&broken)]);
+        assert_eq!(s.next_retry(), None);
+    }
+
+    #[test]
+    fn ends_the_session_when_its_program_has_gone() {
+        let mut s = enabled();
+        s.osc(&[b"t=update:f=1", &b64(FULL)]);
+        s.check_process_group(Some(100));
+        s.check_process_group(Some(100));
+        assert!(s.tree.is_some());
+        // The shell took the terminal back.
+        s.check_process_group(Some(50));
+        assert!(!s.enabled);
+        assert!(s.tree.is_none());
+        // A new session belongs to whoever is in the foreground then.
+        s.set_mode(MODE_TREES, true, false);
+        s.check_process_group(Some(50));
+        s.check_process_group(Some(50));
+        assert!(s.enabled);
+    }
+
+    #[test]
+    fn reads_the_terminals_limits() {
+        assert_eq!(
+            FromHost::parse(b"\x1b[?508;1;1;8;1024;10000;7y"),
+            Some(FromHost::Capabilities {
+                chunk_kib: 8,
+                msg_kib: 1024,
+                nodes: 10000
+            })
+        );
+        // Less than the spec's minimums is taken as the minimums.
+        assert_eq!(
+            FromHost::parse(b"\x1b[?508;1;1;1;1;1;0y"),
+            Some(FromHost::Capabilities {
+                chunk_kib: MIN_CHUNK_KIB,
+                msg_kib: MIN_MSG_KIB,
+                nodes: MIN_NODES
             })
         );
     }

@@ -2185,6 +2185,8 @@ pub(crate) struct Screen {
     pending_forwarded_queries: HashMap<u32, PendingForwardEntry>,
     /// OSC 508 composition for every client.
     osc508: crate::osc508::Mux,
+    /// When a render is already due for OSC 508 to repeat a demand.
+    osc508_wakeup: Option<std::time::Instant>,
     forward_queue: VecDeque<PendingForward>,
     forward_in_flight_token: Option<u32>,
     pending_clipboard_forwards: HashMap<u32, PendingForwardEntry>,
@@ -2563,6 +2565,7 @@ impl Screen {
             next_forward_token: 1, // 0 is reserved as the startup sentinel
             pending_forwarded_queries: HashMap::new(),
             osc508: Default::default(),
+            osc508_wakeup: None,
             forward_queue: VecDeque::new(),
             forward_in_flight_token: None,
             pending_clipboard_forwards: HashMap::new(),
@@ -5882,7 +5885,7 @@ impl Screen {
     /// tree of what it shows, and tell panes whether anyone wants their
     /// trees. Returns whether anything was added to `output`.
     fn osc508_render(&mut self, output: &mut Output) -> bool {
-        use crate::osc508::{PaneView, TabView, View};
+        use crate::osc508::{PaneText, PaneView, TabView, View};
         let clients: Vec<(ClientId, usize)> = self
             .active_tab_ids
             .iter()
@@ -5900,22 +5903,42 @@ impl Screen {
             }
         }
         let mut announcements = vec![];
+        let now = std::time::Instant::now();
+        let mut next_retry: Option<std::time::Instant> = None;
         for tab in self.tabs.values_mut() {
             for pane in tab.osc508_all_panes_mut() {
                 let pane_id = pane.pid();
                 if let Some(session) = pane.osc508_session_mut() {
-                    if let (Some(bytes), PaneId::Terminal(id)) =
-                        (session.set_wanted(wanted.contains(&pane_id)), pane_id)
-                    {
-                        let _ = self
-                            .bus
-                            .senders
-                            .send_to_pty_writer(PtyWriteInstruction::Write(bytes, id, None));
+                    let wanted = session.set_wanted(wanted.contains(&pane_id));
+                    let retry = session.poll_retry(now);
+                    if let PaneId::Terminal(id) = pane_id {
+                        for bytes in wanted.into_iter().chain(retry) {
+                            let _ = self
+                                .bus
+                                .senders
+                                .send_to_pty_writer(PtyWriteInstruction::Write(bytes, id, None));
+                        }
                     }
+                    next_retry = next_retry.into_iter().chain(session.next_retry()).min();
                     for announcement in session.announcements.drain(..) {
                         announcements.push((pane_id, announcement));
                     }
                 }
+            }
+        }
+        // Render again when a pane's demand is due to be repeated.
+        if let Some(at) = next_retry {
+            if self
+                .osc508_wakeup
+                .map_or(true, |scheduled| scheduled <= now || at < scheduled)
+            {
+                self.osc508_wakeup = Some(at);
+                let _ = self
+                    .bus
+                    .senders
+                    .send_to_background_jobs(BackgroundJob::Osc508Wakeup(
+                        at.saturating_duration_since(now),
+                    ));
             }
         }
         let session_name = zellij_utils::envs::get_session_name().unwrap_or_default();
@@ -5938,15 +5961,12 @@ impl Screen {
                 })
                 .collect();
             let panes = tab.osc508_panes();
-            let any_tree = panes.iter().any(|pane| {
-                pane.osc508_session()
-                    .is_some_and(|(session, _)| session.tree.is_some())
-            });
+            let client_id = *client;
             let views: Vec<PaneView> = panes
                 .iter()
                 .map(|pane| {
+                    let pane = *pane;
                     let session = pane.osc508_session();
-                    let has_tree = session.is_some_and(|(s, _)| s.tree.is_some());
                     PaneView {
                         id: pane.pid(),
                         title: pane.current_title(),
@@ -5956,8 +5976,12 @@ impl Screen {
                         rows: pane.get_content_rows(),
                         cursor_row: session.map(|(_, row)| row),
                         session: session.map(|(s, _)| s),
-                        text: (any_tree && !has_tree)
-                            .then(|| pane.dump_screen(false, Some(*client))),
+                        text: Box::new(move |skip| {
+                            pane.osc508_text(skip).unwrap_or_else(|| PaneText {
+                                text: pane.dump_screen(false, Some(client_id)),
+                                caret: None,
+                            })
+                        }),
                     }
                 })
                 .collect();

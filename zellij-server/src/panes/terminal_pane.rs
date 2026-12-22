@@ -1258,6 +1258,10 @@ impl Pane for TerminalPane {
     fn osc508_session_mut(&mut self) -> Option<&mut crate::osc508::PaneSession> {
         Some(&mut self.grid.osc508)
     }
+    fn osc508_text(&self, skip: Option<std::ops::Range<usize>>) -> Option<crate::osc508::PaneText> {
+        let (text, caret) = self.grid.osc508_text(skip);
+        Some(crate::osc508::PaneText { text, caret })
+    }
     fn set_bell_notification(&mut self, val: bool) {
         self.has_bell_notification = val;
     }

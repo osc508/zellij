@@ -794,6 +794,7 @@ pub enum BackgroundJobContext {
     StopFlashPaneBell,
     FlashTabBell,
     StopFlashTabBell,
+    Osc508Wakeup,
     StartNestedGuestPing,
     StopNestedGuestPing,
     TrimAllocator,

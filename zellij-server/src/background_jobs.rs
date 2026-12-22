@@ -112,6 +112,8 @@ pub enum BackgroundJob {
     },
     AttentionIdleCheck(PaneId, u64),
     ReportHostProgramStatus(Option<zellij_utils::attention::HostProgramStatus>),
+    /// Render after this long, when an OSC 508 demand is due again.
+    Osc508Wakeup(Duration),
     Exit,
 }
 
@@ -159,6 +161,7 @@ impl From<&BackgroundJob> for BackgroundJobContext {
             BackgroundJob::ReportHostProgramStatus(..) => {
                 BackgroundJobContext::ReportHostProgramStatus
             },
+            BackgroundJob::Osc508Wakeup(..) => BackgroundJobContext::Osc508Wakeup,
             BackgroundJob::Exit => BackgroundJobContext::Exit,
         }
     }
@@ -993,6 +996,15 @@ pub(crate) fn background_jobs_main(
                             let _ = senders
                                 .send_to_screen(ScreenInstruction::SetTabBellFlash(tab_id, false));
                         }
+                    }
+                });
+            },
+            BackgroundJob::Osc508Wakeup(delay) => {
+                runtime.spawn({
+                    let senders = bus.senders.clone();
+                    async move {
+                        tokio::time::sleep(delay).await;
+                        let _ = senders.send_to_screen(ScreenInstruction::Render);
                     }
                 });
             },

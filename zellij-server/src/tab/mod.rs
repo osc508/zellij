@@ -1015,6 +1015,13 @@ pub trait Pane {
     fn osc508_session_mut(&mut self) -> Option<&mut crate::osc508::PaneSession> {
         None
     }
+    /// The pane's visible text for OSC 508, less the rows in `skip`.
+    fn osc508_text(
+        &self,
+        _skip: Option<std::ops::Range<usize>>,
+    ) -> Option<crate::osc508::PaneText> {
+        None
+    }
     fn set_bell_notification(&mut self, _val: bool) {}
     fn get_bell_notification(&self) -> bool {
         false
@@ -5374,6 +5381,12 @@ impl Tab {
                 .with_context(err_context)?;
             }
             terminal_output.handle_pty_bytes(bytes);
+            if let Some(session) = terminal_output
+                .osc508_session_mut()
+                .filter(|session| session.enabled)
+            {
+                session.check_process_group(self.os_api.foreground_process_group(pid));
+            }
             let messages_to_pty = terminal_output.drain_messages_to_pty();
             let forwarded_queries = terminal_output.drain_forwarded_queries();
             // If at least one forward was produced, the pane stopped

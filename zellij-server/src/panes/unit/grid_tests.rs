@@ -11577,3 +11577,54 @@ fn oversized_xtgettcap_request_is_dropped() {
     vte_parser.feed(&mut grid, &sequence);
     assert!(grid.pending_messages_to_pty.is_empty());
 }
+
+fn grid_with_osc508_session(rest: &str) -> Grid {
+    // Enable the session and send a tree, then whatever ends it.
+    let tree = r#"{"full":true,"seq":1,"root":1,"focus":1,"name":"t","nodes":[{"id":1,"role":"button","label":"b"}]}"#;
+    let mut content = String::from("\x1b[?2508h\x1b]508;t=update:f=1;");
+    content.push_str(&BASE64_ENCODER.encode(tree));
+    content.push_str("\x1b\\");
+    let grid = create_grid_with_content(&content);
+    assert!(grid.osc508.tree.is_some());
+    let mut grid = grid;
+    let mut vte_parser = vt_parser::Parser::new();
+    vte_parser.feed(&mut grid, rest.as_bytes());
+    grid
+}
+
+#[test]
+fn osc508_session_ends_on_a_soft_reset() {
+    let grid = grid_with_osc508_session("\x1b[!p");
+    assert!(!grid.osc508.enabled);
+    assert!(grid.osc508.tree.is_none());
+}
+
+#[test]
+fn osc508_session_ends_when_the_shell_reports_a_prompt() {
+    for marker in ["\x1b]133;A\x07", "\x1b]133;D;137\x07"] {
+        let grid = grid_with_osc508_session(marker);
+        assert!(!grid.osc508.enabled, "{marker:?}");
+        assert!(grid.osc508.tree.is_none(), "{marker:?}");
+    }
+    // Other marks, such as the start of the command's output, don't.
+    let grid = grid_with_osc508_session("\x1b]133;C\x07");
+    assert!(grid.osc508.tree.is_some());
+}
+
+#[test]
+fn osc508_text_has_the_caret_and_leaves_out_rows() {
+    let grid = create_grid_with_content("one\r\ntwo\r\n$ ls -l");
+    assert_eq!(
+        grid.osc508_text(None),
+        ("one\ntwo\n$ ls -l".to_owned(), Some(15))
+    );
+    assert_eq!(
+        grid.osc508_text(Some(0..2)),
+        ("$ ls -l".to_owned(), Some(7))
+    );
+    // The cursor's row left out: no caret.
+    assert_eq!(grid.osc508_text(Some(2..3)), ("one\ntwo".to_owned(), None));
+    // A caret back inside a line counts code points, whatever their width.
+    let grid = create_grid_with_content("日本 ok\x1b[3D");
+    assert_eq!(grid.osc508_text(None), ("日本 ok".to_owned(), Some(2)));
+}

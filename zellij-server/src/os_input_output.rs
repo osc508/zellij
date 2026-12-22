@@ -430,6 +430,11 @@ pub trait ServerOsApi: Send + Sync {
     ) -> HashMap<u32, Vec<String>> {
         HashMap::new()
     }
+    /// The foreground process group of a terminal pane's pty, where the
+    /// platform has one.
+    fn foreground_process_group(&self, _terminal_id: u32) -> Option<i32> {
+        None
+    }
     /// Writes the given buffer to a string
     fn write_to_file(&mut self, buf: String, file: Option<String>) -> Result<()>;
 
@@ -647,6 +652,11 @@ impl ServerOsApi for ServerOsInputOutput {
             }
         }
         cmds
+    }
+
+    #[cfg(unix)]
+    fn foreground_process_group(&self, terminal_id: u32) -> Option<i32> {
+        self.pty_backend.tcgetpgrp(terminal_id)
     }
 
     #[cfg(unix)]
